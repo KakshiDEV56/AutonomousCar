@@ -150,9 +150,11 @@ controls.enableDamping = true;
 controls.dampingFactor = 0.08;
 controls.enablePan = true;
 controls.screenSpacePanning = true;
-controls.maxPolarAngle = Math.PI * 0.495;
-controls.minDistance = 1.2;
+controls.maxPolarAngle = Math.PI * 0.92;
+controls.minPolarAngle = 0.05;
+controls.minDistance = 0.28;
 controls.maxDistance = 55;
+controls.zoomSpeed = 1.15;
 controls.target.set(0, 1.0, 0);
 
 // Soft skylight + warm ambient fill (tunnel is mostly point-lit)
@@ -331,13 +333,14 @@ function wrapWheelPivots(root, out) {
 function paintPartMaterial(m, part, role, bodyColor) {
   if (!m) return m;
   const mat = role === "npc" ? m.clone() : m;
-  if (part === "wheel") {
+  // Wheels + side mirrors stay solid black on ego and NPCs (not ghosted with the shell)
+  if (part === "wheel" || part === "mirror") {
     mat.transparent = false;
     mat.opacity = 1;
     mat.depthWrite = true;
     mat.color = new THREE.Color(0x050505);
-    mat.roughness = 0.92;
-    mat.metalness = 0.05;
+    mat.roughness = part === "mirror" ? 0.28 : 0.92;
+    mat.metalness = part === "mirror" ? 0.65 : 0.05;
     mat.emissive = new THREE.Color(0x000000);
     if (mat.map) mat.map = null;
     mat.needsUpdate = true;
@@ -345,10 +348,10 @@ function paintPartMaterial(m, part, role, bodyColor) {
     mat.transparent = false;
     mat.opacity = 1;
     mat.depthWrite = true;
-    if (part === "glass" || part === "mirror") {
+    if (part === "glass") {
       mat.color = new THREE.Color(0x050505);
-      mat.roughness = part === "glass" ? 0.12 : 0.35;
-      mat.metalness = part === "glass" ? 0.08 : 0.55;
+      mat.roughness = 0.12;
+      mat.metalness = 0.08;
       mat.emissive = new THREE.Color(0x000000);
       if (mat.map) mat.map = null;
     } else {
@@ -359,6 +362,7 @@ function paintPartMaterial(m, part, role, bodyColor) {
     }
     mat.needsUpdate = true;
   } else {
+    // Ego body + cabin glass: ghostable so Stop & inspect can see hardware
     bodyMats.push(mat);
     mat.transparent = true;
     mat.depthWrite = true;
@@ -1262,16 +1266,25 @@ function applyGhost(on) {
     m.depthWrite = !on;
     m.needsUpdate = true;
   });
-  // Wheels stay fully opaque black
-  wheelMeshes.forEach((w) => {
-    const mats = Array.isArray(w.material) ? w.material : [w.material];
-    mats.forEach((m) => {
-      if (!m) return;
-      m.transparent = false;
-      m.opacity = 1;
-      m.color?.setHex?.(0x050505);
+  // Wheel spin pivots + any mirror/wheel meshes under the ego stay opaque black
+  const keepBlack = (root) => {
+    root.traverse((o) => {
+      if (!o.isMesh || !o.material) return;
+      const part = classifyCarPart(o);
+      if (part !== "wheel" && part !== "mirror") return;
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      mats.forEach((m) => {
+        if (!m) return;
+        m.transparent = false;
+        m.opacity = 1;
+        m.depthWrite = true;
+        m.color?.setHex?.(0x050505);
+        m.needsUpdate = true;
+      });
     });
-  });
+  };
+  wheelMeshes.forEach((w) => keepBlack(w));
+  if (carLoaded) keepBlack(carLoaded);
   hardwareRoot.visible = true;
 }
 
