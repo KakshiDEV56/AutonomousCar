@@ -213,6 +213,8 @@ let hoverPartId = null;
 let barrierTemplate = null;
 /** Sketchfab Obstacle conus (AAAndrey) — fitted upright ~0.78 m. */
 let coneTemplate = null;
+/** Sketchfab Victorian street lamp (wallstreetgoat) — fitted ~3.4 m. */
+let streetLightTemplate = null;
 let roadSurfaceY = 0;
 let roadHalfWidth = 3.2;
 let trackZMin = -40;
@@ -1041,6 +1043,75 @@ function spawnCones() {
   );
 }
 
+/**
+ * Fit street-light.glb upright, grounded, ~targetH metres tall.
+ * Asset: Sketchfab "Street Lamp / Victorian Lamp Post - Low Poly" by wallstreetgoat (CC-BY-4.0)
+ * https://sketchfab.com/3d-models/street-lamp-victorian-lamp-post-low-poly-adeab5f156bf4f77b3732065e7abfe8e
+ */
+function prepareStreetLightTemplate(gltfScene, targetH = 3.4) {
+  const wrapper = new THREE.Group();
+  wrapper.add(gltfScene);
+  wrapper.updateMatrixWorld(true);
+  let box = new THREE.Box3().setFromObject(wrapper);
+  box.getSize(_boxSize);
+  if (_boxSize.z >= _boxSize.y && _boxSize.z > _boxSize.x * 0.9) {
+    gltfScene.rotation.x = -Math.PI / 2;
+    wrapper.updateMatrixWorld(true);
+    box.setFromObject(wrapper);
+    box.getSize(_boxSize);
+  }
+  const h = Math.max(_boxSize.y, 1e-3);
+  wrapper.scale.setScalar(targetH / h);
+  wrapper.updateMatrixWorld(true);
+  box.setFromObject(wrapper);
+  box.getCenter(_boxCenter);
+  gltfScene.position.x -= _boxCenter.x;
+  gltfScene.position.z -= _boxCenter.z;
+  wrapper.updateMatrixWorld(true);
+  box.setFromObject(wrapper);
+  gltfScene.position.y -= box.min.y;
+  wrapper.updateMatrixWorld(true);
+  wrapper.traverse((o) => {
+    if (!o.isMesh || !o.material) return;
+    o.castShadow = !isMobile;
+    o.receiveShadow = true;
+    o.frustumCulled = true;
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    mats.forEach((m) => {
+      if (!m) return;
+      if (m.map) m.map.colorSpace = THREE.SRGBColorSpace;
+    });
+  });
+  return wrapper;
+}
+
+/**
+ * Four lamp posts on each side of the tunnel (8 total) at fixed arc-length spacing.
+ * Decorative only — not registered as avoidance obstacles.
+ */
+function spawnStreetLights() {
+  if (!streetLightTemplate || !pathSamples.length) return;
+  const fracs = [0.2, 0.4, 0.6, 0.8];
+  const sideLat = Math.min(Math.max(roadHalfWidth * 0.78, 2.4), 3.2);
+  fracs.forEach((sFrac) => {
+    const s = THREE.MathUtils.clamp(pathLength * sFrac, 12, pathLength - 12);
+    for (const side of [-1, 1]) {
+      const pose = poseOnPath(s, side * sideLat, _poseA);
+      const inst = streetLightTemplate.clone(true);
+      // Face slightly toward the roadway
+      inst.rotation.y = pose.yaw + (side > 0 ? -Math.PI / 2 : Math.PI / 2);
+      inst.position.set(pose.x, roadSurfaceY, pose.z);
+      inst.updateMatrixWorld(true);
+      const grounded = new THREE.Box3().setFromObject(inst);
+      inst.position.y += roadSurfaceY - grounded.min.y;
+      inst.updateMatrixWorld(true);
+      scene.add(inst);
+      freezeStatic(inst);
+    }
+  });
+  console.info("[street lights] ×8 (4 per side) wallstreetgoat / Sketchfab CC-BY-4.0");
+}
+
 async function loadAssets() {
   const loader = new GLTFLoader();
   setLoad(0.04, "Loading tunnel interior…");
@@ -1138,6 +1209,17 @@ async function loadAssets() {
     console.info("[cones] Obstacle conus ×3 on path (AAAndrey / Sketchfab CC-BY)");
   } catch (err) {
     console.warn("obstacle_conus_fit.glb", err);
+  }
+
+  setLoad(0.94, "Placing street lights…");
+  try {
+    const lampGltf = await new Promise((resolve, reject) => {
+      loader.load("./assets/street_light.glb", resolve, undefined, reject);
+    });
+    streetLightTemplate = prepareStreetLightTemplate(lampGltf.scene, 3.4);
+    spawnStreetLights();
+  } catch (err) {
+    console.warn("street_light.glb", err);
   }
 
   const lane = Math.min(LANE_OFFSET, roadHalfWidth * 0.28);
