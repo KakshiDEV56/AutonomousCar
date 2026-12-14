@@ -8,7 +8,6 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
-import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 
 /** Demo distances (m). Hardware targets remain 30 cm / 12 cm in the legend. */
 const WARN_M = 3.4;
@@ -132,19 +131,18 @@ const canvas = document.getElementById("viewport");
 const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || "");
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: !isMobile, powerPreference: "high-performance" });
 renderer.setPixelRatio(Math.min(devicePixelRatio || 1, isMobile ? 1.5 : 2));
-// Daylight sky outside the tunnel (interior still point-lit)
-renderer.setClearColor(0x87b5d9, 1);
+renderer.setClearColor(0x141618, 1);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.05;
+renderer.toneMappingExposure = 1.2;
 
 const scene = new THREE.Scene();
-// Soft daylight haze — far enough that tunnel fixtures stay readable inside
-scene.fog = new THREE.Fog(0xb7cfe3, 55, 210);
+// Soft tunnel haze — keep far enough that fixtures stay readable
+scene.fog = new THREE.Fog(0x141618, 48, 130);
 
-const camera = new THREE.PerspectiveCamera(50, 1, 0.05, 360);
+const camera = new THREE.PerspectiveCamera(50, 1, 0.05, 220);
 camera.position.set(4.5, 2.4, 11);
 
 const controls = new OrbitControls(camera, canvas);
@@ -155,30 +153,24 @@ controls.screenSpacePanning = true;
 controls.maxPolarAngle = Math.PI * 0.92;
 controls.minPolarAngle = 0.05;
 controls.minDistance = 0.28;
-controls.maxDistance = 90;
+controls.maxDistance = 55;
 controls.zoomSpeed = 1.15;
 controls.target.set(0, 1.0, 0);
 
-// Daylight skylight + sun (tunnel still gets its own point lights)
-scene.add(new THREE.HemisphereLight(0xd8e7f5, 0x3d4a28, 0.72));
-const sun = new THREE.DirectionalLight(0xfff1d6, 1.05);
-sun.position.set(28, 48, 12);
+// Soft skylight + warm ambient fill (tunnel is mostly point-lit)
+scene.add(new THREE.HemisphereLight(0xc5d0de, 0x1a1814, 0.32));
+const sun = new THREE.DirectionalLight(0xffe8d0, 0.22);
+sun.position.set(4, 18, 2);
 sun.castShadow = !isMobile;
 sun.shadow.mapSize.set(isMobile ? 1024 : 1536, isMobile ? 1024 : 1536);
-sun.shadow.camera.near = 2;
-sun.shadow.camera.far = 160;
-sun.shadow.camera.left = -70;
-sun.shadow.camera.right = 70;
-sun.shadow.camera.top = 70;
-sun.shadow.camera.bottom = -70;
-sun.shadow.bias = -0.00025;
+sun.shadow.camera.near = 1;
+sun.shadow.camera.far = 70;
+sun.shadow.camera.left = -28;
+sun.shadow.camera.right = 28;
+sun.shadow.camera.top = 28;
+sun.shadow.camera.bottom = -28;
 scene.add(sun);
-scene.add(new THREE.AmbientLight(0xf0f4ea, 0.38));
-
-/** Decorative outdoors only — never registered as drive obstacles. */
-const outdoorRoot = new THREE.Group();
-outdoorRoot.name = "outdoorScenery";
-scene.add(outdoorRoot);
+scene.add(new THREE.AmbientLight(0xfff0e4, 0.48));
 
 const carRoot = new THREE.Group();
 scene.add(carRoot);
@@ -236,10 +228,6 @@ let coneTemplate = null;
 let concreteTemplate = null;
 /** Sketchfab Victorian street lamp (wallstreetgoat) — fitted ~3.4 m. */
 let streetLightTemplate = null;
-/** Outdoor props (outside tunnel only — clouds / trees / grass). */
-let cloudTemplate = null;
-let treeTemplate = null;
-let grassTemplate = null;
 let roadSurfaceY = 0;
 let roadHalfWidth = 3.2;
 let trackZMin = -40;
@@ -1696,270 +1684,6 @@ function spawnStreetLights() {
   console.info("[street lights] ×8 (4 per side) wallstreetgoat / Sketchfab CC-BY-4.0");
 }
 
-/**
- * Merge many GLB meshes into one mesh per material (3d-js-skills: geometry-merge-static).
- * realtime_grass.glb ships ~2000 tiny plates — unusable as draw calls until merged.
- */
-function mergeGltfByMaterial(gltfScene) {
-  const wrapper = new THREE.Group();
-  wrapper.add(gltfScene);
-  wrapper.updateMatrixWorld(true);
-  const buckets = new Map();
-  wrapper.traverse((o) => {
-    if (!o.isMesh || !o.geometry) return;
-    const mats = Array.isArray(o.material) ? o.material : [o.material];
-    mats.forEach((mat, mi) => {
-      const key = mat?.uuid || `m${mi}`;
-      if (!buckets.has(key)) buckets.set(key, { mat, geos: [] });
-      let geo = o.geometry;
-      if (Array.isArray(o.material) && o.geometry.groups?.length) {
-        // Multi-material meshes are rare here; clone full geo once per first mat
-        if (mi > 0) return;
-      }
-      geo = geo.clone();
-      geo.applyMatrix4(o.matrixWorld);
-      buckets.get(key).geos.push(geo);
-    });
-  });
-  const out = new THREE.Group();
-  out.name = "mergedProp";
-  for (const { mat, geos } of buckets.values()) {
-    if (!geos.length) continue;
-    let merged = null;
-    try {
-      merged = mergeGeometries(geos, false);
-    } catch (err) {
-      console.warn("[mergeGltfByMaterial]", err);
-    }
-    geos.forEach((g) => g.dispose());
-    if (!merged) continue;
-    const mesh = new THREE.Mesh(merged, mat);
-    mesh.frustumCulled = true;
-    out.add(mesh);
-  }
-  // Free original GPU buffers once merge succeeded (skills: memory-dispose-geometry)
-  if (out.children.length) {
-    gltfScene.traverse((o) => {
-      if (o.geometry) o.geometry.dispose();
-    });
-  }
-  wrapper.remove(gltfScene);
-  return out;
-}
-
-function tipUpIfFlat(root) {
-  root.updateMatrixWorld(true);
-  const box = new THREE.Box3().setFromObject(root);
-  box.getSize(_boxSize);
-  if (_boxSize.z > _boxSize.y * 1.15 && _boxSize.z > _boxSize.x * 0.85) {
-    root.rotation.x = -Math.PI / 2;
-    root.updateMatrixWorld(true);
-  }
-}
-
-function centerOnXZAndGround(root) {
-  root.updateMatrixWorld(true);
-  let box = new THREE.Box3().setFromObject(root);
-  box.getCenter(_boxCenter);
-  root.position.x -= _boxCenter.x;
-  root.position.z -= _boxCenter.z;
-  root.updateMatrixWorld(true);
-  box = new THREE.Box3().setFromObject(root);
-  root.position.y -= box.min.y;
-  root.updateMatrixWorld(true);
-}
-
-function prepareCloudTemplate(gltfScene) {
-  const root = new THREE.Group();
-  root.add(gltfScene);
-  tipUpIfFlat(root);
-  root.updateMatrixWorld(true);
-  const box = new THREE.Box3().setFromObject(root);
-  box.getSize(_boxSize);
-  const targetW = 38;
-  root.scale.setScalar(targetW / Math.max(_boxSize.x, _boxSize.z, 1));
-  centerOnXZAndGround(root);
-  root.traverse((o) => {
-    if (!o.isMesh || !o.material) return;
-    o.castShadow = false;
-    o.receiveShadow = false;
-    o.frustumCulled = true;
-    const mats = Array.isArray(o.material) ? o.material : [o.material];
-    mats.forEach((m) => {
-      if (!m) return;
-      if (m.map) m.map.colorSpace = THREE.SRGBColorSpace;
-      m.transparent = true;
-      m.opacity = Math.min(m.opacity ?? 1, 0.92);
-      m.depthWrite = false;
-      m.side = THREE.DoubleSide;
-    });
-  });
-  return root;
-}
-
-function prepareTreeTemplate(gltfScene, targetH = 11) {
-  const root = new THREE.Group();
-  root.add(gltfScene);
-  tipUpIfFlat(root);
-  root.updateMatrixWorld(true);
-  let box = new THREE.Box3().setFromObject(root);
-  box.getSize(_boxSize);
-  root.scale.setScalar(targetH / Math.max(_boxSize.y, 1e-3));
-  centerOnXZAndGround(root);
-  root.traverse((o) => {
-    if (!o.isMesh || !o.material) return;
-    o.castShadow = !isMobile;
-    o.receiveShadow = true;
-    o.frustumCulled = true;
-    const mats = Array.isArray(o.material) ? o.material : [o.material];
-    mats.forEach((m) => {
-      if (!m) return;
-      if (m.map) m.map.colorSpace = THREE.SRGBColorSpace;
-      // Leaves often use cutout — alphaTest avoids costly blending (skills: material-avoid-transparency)
-      if (m.transparent || (m.map && m.alphaMap)) {
-        m.transparent = false;
-        m.alphaTest = 0.45;
-        m.depthWrite = true;
-        m.side = THREE.DoubleSide;
-      }
-    });
-  });
-  return root;
-}
-
-function prepareGrassTemplate(gltfScene, targetH = 0.55) {
-  // Merge ~2000 plates → few draw calls, then scale to a short field patch
-  let merged = mergeGltfByMaterial(gltfScene);
-  let meshCount = 0;
-  merged.traverse((o) => {
-    if (o.isMesh) meshCount += 1;
-  });
-  if (meshCount === 0) {
-    // Attribute mismatch fallback: keep the raw scene (still outside-only, few patches)
-    console.warn("[grass] merge failed — using unmerged patch");
-    merged = new THREE.Group();
-    merged.add(gltfScene);
-  }
-  tipUpIfFlat(merged);
-  merged.updateMatrixWorld(true);
-  let box = new THREE.Box3().setFromObject(merged);
-  box.getSize(_boxSize);
-  const h = Math.max(_boxSize.y, 1e-3);
-  merged.scale.setScalar(targetH / h);
-  centerOnXZAndGround(merged);
-  const maxAni = renderer.capabilities.getMaxAnisotropy();
-  merged.traverse((o) => {
-    if (!o.isMesh || !o.material) return;
-    o.castShadow = false;
-    o.receiveShadow = true;
-    o.frustumCulled = true;
-    const mats = Array.isArray(o.material) ? o.material : [o.material];
-    mats.forEach((m) => {
-      if (!m) return;
-      if (m.map) {
-        m.map.colorSpace = THREE.SRGBColorSpace;
-        m.map.anisotropy = Math.min(4, maxAni || 1);
-      }
-      if (m.transparent || m.alphaTest > 0) {
-        m.transparent = false;
-        m.alphaTest = Math.max(m.alphaTest || 0, 0.35);
-        m.depthWrite = true;
-        m.side = THREE.DoubleSide;
-      }
-    });
-  });
-  return merged;
-}
-
-/** Soft green ground under/around the tunnel so the outdoors read as a real landscape. */
-function addOutdoorGround() {
-  const geo = new THREE.CircleGeometry(120, isMobile ? 40 : 64);
-  const mat = new THREE.MeshLambertMaterial({ color: 0x4f7d3e });
-  const ground = new THREE.Mesh(geo, mat);
-  ground.name = "outdoorGround";
-  ground.rotation.x = -Math.PI / 2;
-  ground.position.y = roadSurfaceY - 0.12;
-  ground.receiveShadow = true;
-  ground.castShadow = false;
-  ground.frustumCulled = true;
-  outdoorRoot.add(ground);
-  freezeStatic(ground);
-}
-
-/**
- * Place clouds / trees / grass OUTSIDE the tunnel only (large lateral offset).
- * Decorative — never pushed into `obstacles`. Counts capped on mobile.
- */
-function spawnOutdoorScenery() {
-  if (!pathSamples.length) return;
-  addOutdoorGround();
-
-  const treeCount = isMobile ? 6 : 12;
-  const grassCount = isMobile ? 6 : 10;
-  const cloudCount = isMobile ? 3 : 5;
-  // Beyond tunnel arch / road — never inside the drive corridor
-  const outsideLat = Math.max(roadHalfWidth * 2.6, 9.5);
-
-  if (treeTemplate) {
-    for (let i = 0; i < treeCount; i++) {
-      const u = (i + 0.5) / treeCount;
-      const s = THREE.MathUtils.clamp(pathLength * (0.08 + u * 0.84), 10, pathLength - 10);
-      const side = i % 2 === 0 ? -1 : 1;
-      const lat = side * (outsideLat + (i % 3) * 2.4);
-      const pose = poseOnPath(s, lat, _poseA);
-      const inst = treeTemplate.clone(true);
-      inst.rotation.y = pose.yaw + (i % 5) * 0.7;
-      inst.position.set(pose.x, roadSurfaceY, pose.z);
-      inst.updateMatrixWorld(true);
-      const box = new THREE.Box3().setFromObject(inst);
-      inst.position.y += roadSurfaceY - box.min.y;
-      outdoorRoot.add(inst);
-      freezeStatic(inst);
-    }
-  }
-
-  if (grassTemplate) {
-    for (let i = 0; i < grassCount; i++) {
-      const u = (i + 0.35) / grassCount;
-      const s = THREE.MathUtils.clamp(pathLength * (0.06 + u * 0.88), 8, pathLength - 8);
-      const side = i % 2 === 0 ? 1 : -1;
-      const lat = side * (outsideLat * 0.72 + (i % 4) * 1.8);
-      const pose = poseOnPath(s, lat, _poseA);
-      const inst = grassTemplate.clone(true);
-      const scatter = 1.1 + (i % 3) * 0.35;
-      inst.scale.multiplyScalar(scatter);
-      inst.rotation.y = pose.yaw + i * 0.9;
-      inst.position.set(pose.x, roadSurfaceY, pose.z);
-      inst.updateMatrixWorld(true);
-      const box = new THREE.Box3().setFromObject(inst);
-      inst.position.y += roadSurfaceY - box.min.y;
-      outdoorRoot.add(inst);
-      freezeStatic(inst);
-    }
-  }
-
-  if (cloudTemplate) {
-    for (let i = 0; i < cloudCount; i++) {
-      const u = (i + 0.2) / cloudCount;
-      const s = THREE.MathUtils.clamp(pathLength * (0.12 + u * 0.76), 15, pathLength - 15);
-      const side = i % 2 === 0 ? -1 : 1;
-      const lat = side * (outsideLat * 1.4 + (i % 3) * 6);
-      const pose = poseOnPath(s, lat, _poseA);
-      const inst = cloudTemplate.clone(true);
-      const skyY = roadSurfaceY + 26 + (i % 3) * 5;
-      inst.position.set(pose.x + side * 4, skyY, pose.z);
-      inst.rotation.y = i * 1.1;
-      outdoorRoot.add(inst);
-      freezeStatic(inst);
-    }
-  }
-
-  freezeStatic(outdoorRoot);
-  console.info(
-    `[outdoor] trees=${treeCount} grass=${grassCount} clouds=${cloudCount} (outside tunnel only)`
-  );
-}
-
 async function loadAssets() {
   const loader = new GLTFLoader();
   setLoad(0.04, "Loading tunnel interior…");
@@ -2073,7 +1797,7 @@ async function loadAssets() {
     console.warn("concrete_obstacle.glb", err);
   }
 
-  setLoad(0.9, "Placing street lights…");
+  setLoad(0.94, "Placing street lights…");
   try {
     const lampGltf = await new Promise((resolve, reject) => {
       loader.load("./assets/street_light.glb", resolve, undefined, reject);
@@ -2082,37 +1806,6 @@ async function loadAssets() {
     spawnStreetLights();
   } catch (err) {
     console.warn("street_light.glb", err);
-  }
-
-  setLoad(0.93, "Dressing outdoors (grass / trees / clouds)…");
-  try {
-    const grassGltf = await new Promise((resolve, reject) => {
-      loader.load("./assets/realtime_grass.glb", resolve, undefined, reject);
-    });
-    grassTemplate = prepareGrassTemplate(grassGltf.scene, 0.55);
-  } catch (err) {
-    console.warn("realtime_grass.glb", err);
-  }
-  try {
-    const treeGltf = await new Promise((resolve, reject) => {
-      loader.load("./assets/real_trees.glb", resolve, undefined, reject);
-    });
-    treeTemplate = prepareTreeTemplate(treeGltf.scene, isMobile ? 9 : 11);
-  } catch (err) {
-    console.warn("real_trees.glb", err);
-  }
-  try {
-    const cloudGltf = await new Promise((resolve, reject) => {
-      loader.load("./assets/cloud.glb", resolve, undefined, reject);
-    });
-    cloudTemplate = prepareCloudTemplate(cloudGltf.scene);
-  } catch (err) {
-    console.warn("cloud.glb", err);
-  }
-  try {
-    spawnOutdoorScenery();
-  } catch (err) {
-    console.warn("outdoor scenery", err);
   }
 
   const lane = Math.min(LANE_OFFSET, roadHalfWidth * 0.28);
