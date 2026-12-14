@@ -238,7 +238,8 @@ let concreteTemplate = null;
 let streetLightTemplate = null;
 /** Outdoor props (outside tunnel only — clouds / trees / grass). */
 let cloudTemplate = null;
-let treeTemplate = null;
+/** Diverse tree templates (maple + low-poly pack variants). */
+let treeTemplates = [];
 let grassTemplate = null;
 let roadSurfaceY = 0;
 let roadHalfWidth = 3.2;
@@ -1797,15 +1798,7 @@ function prepareCloudTemplate(gltfScene) {
   return root;
 }
 
-function prepareTreeTemplate(gltfScene, targetH = 11) {
-  const root = new THREE.Group();
-  root.add(gltfScene);
-  tipUpIfFlat(root);
-  root.updateMatrixWorld(true);
-  let box = new THREE.Box3().setFromObject(root);
-  box.getSize(_boxSize);
-  root.scale.setScalar(targetH / Math.max(_boxSize.y, 1e-3));
-  centerOnXZAndGround(root);
+function polishTreeMaterials(root) {
   root.traverse((o) => {
     if (!o.isMesh || !o.material) return;
     o.castShadow = !isMobile;
@@ -1815,27 +1808,79 @@ function prepareTreeTemplate(gltfScene, targetH = 11) {
     mats.forEach((m) => {
       if (!m) return;
       if (m.map) m.map.colorSpace = THREE.SRGBColorSpace;
-      // Leaves often use cutout — alphaTest avoids costly blending (skills: material-avoid-transparency)
-      if (m.transparent || (m.map && m.alphaMap)) {
+      // Leaves: cutout instead of blending (skills: material-avoid-transparency)
+      const name = (m.name || "").toLowerCase();
+      if (m.transparent || m.alphaTest > 0 || /leaf|leaves|foliage/.test(name)) {
         m.transparent = false;
-        m.alphaTest = 0.45;
+        m.alphaTest = Math.max(m.alphaTest || 0, 0.4);
         m.depthWrite = true;
         m.side = THREE.DoubleSide;
       }
     });
   });
+}
+
+function prepareTreeTemplate(gltfScene, targetH = 11) {
+  const root = new THREE.Group();
+  root.add(gltfScene);
+  tipUpIfFlat(root);
+  root.updateMatrixWorld(true);
+  let box = new THREE.Box3().setFromObject(root);
+  box.getSize(_boxSize);
+  root.scale.setScalar(targetH / Math.max(_boxSize.y, 1e-3));
+  centerOnXZAndGround(root);
+  polishTreeMaterials(root);
   return root;
 }
 
-function prepareGrassTemplate(gltfScene, targetH = 0.55) {
-  // Merge ~2000 plates → few draw calls, then scale to a short field patch
+/** Normalize one Tree_XX group from outdoor_nature_pack.glb to a grounded template. */
+function preparePackTreeTemplate(treeRoot, targetH) {
+  const root = new THREE.Group();
+  root.name = treeRoot.name || "packTree";
+  root.add(treeRoot.clone(true));
+  tipUpIfFlat(root);
+  root.updateMatrixWorld(true);
+  let box = new THREE.Box3().setFromObject(root);
+  box.getSize(_boxSize);
+  root.scale.setScalar(targetH / Math.max(_boxSize.y, 1e-3));
+  centerOnXZAndGround(root);
+  polishTreeMaterials(root);
+  return root;
+}
+
+/**
+ * Extract Tree_00… templates + GrassPack from outdoor_nature_pack.glb.
+ * Returns { trees: Group[], grassScene: Object3D|null }.
+ */
+function extractNaturePack(gltfScene) {
+  const trees = [];
+  let grassScene = null;
+  const nodes = [];
+  gltfScene.traverse((o) => {
+    if (/^Tree_\d+/i.test(o.name) && !/_Bark|_Leaves/i.test(o.name)) nodes.push(o);
+    if (/^GrassPack$/i.test(o.name)) grassScene = o;
+  });
+  // Prefer empties / unique roots (avoid double-counting children)
+  const seen = new Set();
+  nodes
+    .filter((o) => !nodes.some((p) => p !== o && o.parent === p))
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .forEach((o) => {
+      if (seen.has(o.name)) return;
+      seen.add(o.name);
+      trees.push(o);
+    });
+  return { trees, grassScene };
+}
+
+function prepareGrassTemplate(gltfScene, targetBladeH = 0.85) {
+  // Merge plates → few draw calls, keep a wide natural field footprint
   let merged = mergeGltfByMaterial(gltfScene);
   let meshCount = 0;
   merged.traverse((o) => {
     if (o.isMesh) meshCount += 1;
   });
   if (meshCount === 0) {
-    // Attribute mismatch fallback: keep the raw scene (still outside-only, few patches)
     console.warn("[grass] merge failed — using unmerged patch");
     merged = new THREE.Group();
     merged.add(gltfScene);
@@ -1844,8 +1889,10 @@ function prepareGrassTemplate(gltfScene, targetH = 0.55) {
   merged.updateMatrixWorld(true);
   let box = new THREE.Box3().setFromObject(merged);
   box.getSize(_boxSize);
+  // Scale so blade height is realistic; preserve wide XZ coverage
   const h = Math.max(_boxSize.y, 1e-3);
-  merged.scale.setScalar(targetH / h);
+  const s = targetBladeH / h;
+  merged.scale.setScalar(s);
   centerOnXZAndGround(merged);
   const maxAni = renderer.capabilities.getMaxAnisotropy();
   merged.traverse((o) => {
@@ -1858,11 +1905,16 @@ function prepareGrassTemplate(gltfScene, targetH = 0.55) {
       if (!m) return;
       if (m.map) {
         m.map.colorSpace = THREE.SRGBColorSpace;
-        m.map.anisotropy = Math.min(4, maxAni || 1);
+        m.map.wrapS = m.map.wrapT = THREE.RepeatWrapping;
+        m.map.anisotropy = Math.min(8, maxAni || 1);
       }
-      if (m.transparent || m.alphaTest > 0) {
+      // Soften flat plastic look
+      if ("roughness" in m) m.roughness = Math.max(m.roughness ?? 0.8, 0.85);
+      if ("metalness" in m) m.metalness = 0;
+      if (m.color) m.color.offsetHSL(0, 0.02, -0.02);
+      if (m.transparent || m.alphaTest > 0 || /grass/i.test(m.name || "")) {
         m.transparent = false;
-        m.alphaTest = Math.max(m.alphaTest || 0, 0.35);
+        m.alphaTest = Math.max(m.alphaTest || 0, 0.3);
         m.depthWrite = true;
         m.side = THREE.DoubleSide;
       }
@@ -1871,70 +1923,87 @@ function prepareGrassTemplate(gltfScene, targetH = 0.55) {
   return merged;
 }
 
-/** Soft green ground under/around the tunnel so the outdoors read as a real landscape. */
+/** Layered ground: deep soil + meadow tint under outdoor props. */
 function addOutdoorGround() {
-  const geo = new THREE.CircleGeometry(120, isMobile ? 40 : 64);
-  const mat = new THREE.MeshLambertMaterial({ color: 0x4f7d3e });
-  const ground = new THREE.Mesh(geo, mat);
-  ground.name = "outdoorGround";
-  ground.rotation.x = -Math.PI / 2;
-  ground.position.y = roadSurfaceY - 0.12;
-  ground.receiveShadow = true;
-  ground.castShadow = false;
-  ground.frustumCulled = true;
-  outdoorRoot.add(ground);
-  freezeStatic(ground);
+  const earth = new THREE.Mesh(
+    new THREE.CircleGeometry(140, isMobile ? 48 : 72),
+    new THREE.MeshLambertMaterial({ color: 0x3f5f32 })
+  );
+  earth.name = "outdoorEarth";
+  earth.rotation.x = -Math.PI / 2;
+  earth.position.y = roadSurfaceY - 0.14;
+  earth.receiveShadow = true;
+  earth.castShadow = false;
+  outdoorRoot.add(earth);
+  freezeStatic(earth);
+
+  // Closer meadow ring — color break so it doesn't read as one flat cartoon disc
+  const meadow = new THREE.Mesh(
+    new THREE.RingGeometry(8, 95, isMobile ? 48 : 72),
+    new THREE.MeshLambertMaterial({ color: 0x5a8a45 })
+  );
+  meadow.name = "outdoorMeadow";
+  meadow.rotation.x = -Math.PI / 2;
+  meadow.position.y = roadSurfaceY - 0.11;
+  meadow.receiveShadow = true;
+  meadow.castShadow = false;
+  outdoorRoot.add(meadow);
+  freezeStatic(meadow);
+}
+
+function placeGroundedClone(template, x, z, yaw, scaleMul = 1) {
+  const inst = template.clone(true);
+  if (scaleMul !== 1) inst.scale.multiplyScalar(scaleMul);
+  inst.rotation.y = yaw;
+  inst.position.set(x, roadSurfaceY, z);
+  inst.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(inst);
+  inst.position.y += roadSurfaceY - box.min.y;
+  outdoorRoot.add(inst);
+  freezeStatic(inst);
+  return inst;
 }
 
 /**
- * Place clouds / trees / grass OUTSIDE the tunnel only (large lateral offset).
+ * Place clouds / diverse trees / grass OUTSIDE the tunnel only.
  * Decorative — never pushed into `obstacles`. Counts capped on mobile.
  */
 function spawnOutdoorScenery() {
   if (!pathSamples.length) return;
   addOutdoorGround();
 
-  const treeCount = isMobile ? 6 : 12;
-  const grassCount = isMobile ? 6 : 10;
+  const treeCount = isMobile ? 10 : 18;
+  const grassCount = isMobile ? 8 : 14;
   const cloudCount = isMobile ? 3 : 5;
-  // Beyond tunnel arch / road — never inside the drive corridor
-  const outsideLat = Math.max(roadHalfWidth * 2.6, 9.5);
+  const outsideLat = Math.max(roadHalfWidth * 2.55, 9.2);
+  const templates = treeTemplates.length ? treeTemplates : [];
 
-  if (treeTemplate) {
+  if (templates.length) {
     for (let i = 0; i < treeCount; i++) {
-      const u = (i + 0.5) / treeCount;
-      const s = THREE.MathUtils.clamp(pathLength * (0.08 + u * 0.84), 10, pathLength - 10);
+      const u = (i + 0.37) / treeCount;
+      const s = THREE.MathUtils.clamp(pathLength * (0.06 + u * 0.88), 10, pathLength - 10);
       const side = i % 2 === 0 ? -1 : 1;
-      const lat = side * (outsideLat + (i % 3) * 2.4);
+      // Irregular orchard spacing — not a drill row
+      const lat =
+        side * (outsideLat + (i % 5) * 1.7 + ((i * 17) % 7) * 0.35 + (i % 3) * 0.9);
       const pose = poseOnPath(s, lat, _poseA);
-      const inst = treeTemplate.clone(true);
-      inst.rotation.y = pose.yaw + (i % 5) * 0.7;
-      inst.position.set(pose.x, roadSurfaceY, pose.z);
-      inst.updateMatrixWorld(true);
-      const box = new THREE.Box3().setFromObject(inst);
-      inst.position.y += roadSurfaceY - box.min.y;
-      outdoorRoot.add(inst);
-      freezeStatic(inst);
+      const tmpl = templates[i % templates.length];
+      const scaleMul = 0.78 + ((i * 13) % 9) * 0.045;
+      const yaw = pose.yaw + ((i * 47) % 360) * (Math.PI / 180);
+      placeGroundedClone(tmpl, pose.x, pose.z, yaw, scaleMul);
     }
   }
 
   if (grassTemplate) {
+    // Overlap wide grass fields along both flanks so the ground reads as meadow, not stamps
     for (let i = 0; i < grassCount; i++) {
-      const u = (i + 0.35) / grassCount;
-      const s = THREE.MathUtils.clamp(pathLength * (0.06 + u * 0.88), 8, pathLength - 8);
+      const u = (i + 0.2) / grassCount;
+      const s = THREE.MathUtils.clamp(pathLength * (0.04 + u * 0.92), 6, pathLength - 6);
       const side = i % 2 === 0 ? 1 : -1;
-      const lat = side * (outsideLat * 0.72 + (i % 4) * 1.8);
+      const lat = side * (outsideLat * 0.55 + (i % 4) * 2.2 + 1.2);
       const pose = poseOnPath(s, lat, _poseA);
-      const inst = grassTemplate.clone(true);
-      const scatter = 1.1 + (i % 3) * 0.35;
-      inst.scale.multiplyScalar(scatter);
-      inst.rotation.y = pose.yaw + i * 0.9;
-      inst.position.set(pose.x, roadSurfaceY, pose.z);
-      inst.updateMatrixWorld(true);
-      const box = new THREE.Box3().setFromObject(inst);
-      inst.position.y += roadSurfaceY - box.min.y;
-      outdoorRoot.add(inst);
-      freezeStatic(inst);
+      const scatter = 0.95 + (i % 5) * 0.12;
+      placeGroundedClone(grassTemplate, pose.x, pose.z, pose.yaw + i * 0.55, scatter);
     }
   }
 
@@ -1956,7 +2025,7 @@ function spawnOutdoorScenery() {
 
   freezeStatic(outdoorRoot);
   console.info(
-    `[outdoor] trees=${treeCount} grass=${grassCount} clouds=${cloudCount} (outside tunnel only)`
+    `[outdoor] treeTypes=${templates.length} trees=${treeCount} grass=${grassCount} clouds=${cloudCount}`
   );
 }
 
@@ -2084,22 +2153,46 @@ async function loadAssets() {
     console.warn("street_light.glb", err);
   }
 
-  setLoad(0.93, "Dressing outdoors (grass / trees / clouds)…");
+  setLoad(0.93, "Dressing outdoors (diverse trees / grass / clouds)…");
+  treeTemplates = [];
+  // Primary: low-poly nature pack (multiple tree shapes + denser grass field)
   try {
-    const grassGltf = await new Promise((resolve, reject) => {
-      loader.load("./assets/realtime_grass.glb", resolve, undefined, reject);
+    const packGltf = await new Promise((resolve, reject) => {
+      loader.load("./assets/outdoor_nature_pack.glb", resolve, undefined, reject);
     });
-    grassTemplate = prepareGrassTemplate(grassGltf.scene, 0.55);
+    const extracted = extractNaturePack(packGltf.scene);
+    const heights = isMobile
+      ? [6.5, 7.5, 8.2, 9.0, 10.0, 11.0]
+      : [6.2, 7.4, 8.5, 9.6, 10.8, 12.0, 13.2, 8.0, 11.5, 14.0];
+    extracted.trees.forEach((t, i) => {
+      treeTemplates.push(preparePackTreeTemplate(t, heights[i % heights.length]));
+    });
+    if (extracted.grassScene) {
+      grassTemplate = prepareGrassTemplate(extracted.grassScene, 0.9);
+      console.info(`[outdoor] nature pack trees=${extracted.trees.length} + grass field`);
+    }
   } catch (err) {
-    console.warn("realtime_grass.glb", err);
+    console.warn("outdoor_nature_pack.glb", err);
   }
+  // Maple accent for extra species diversity
   try {
     const treeGltf = await new Promise((resolve, reject) => {
       loader.load("./assets/real_trees.glb", resolve, undefined, reject);
     });
-    treeTemplate = prepareTreeTemplate(treeGltf.scene, isMobile ? 9 : 11);
+    treeTemplates.push(prepareTreeTemplate(treeGltf.scene, isMobile ? 9 : 11));
   } catch (err) {
     console.warn("real_trees.glb", err);
+  }
+  // Fallback grass if pack had none
+  if (!grassTemplate) {
+    try {
+      const grassGltf = await new Promise((resolve, reject) => {
+        loader.load("./assets/realtime_grass.glb", resolve, undefined, reject);
+      });
+      grassTemplate = prepareGrassTemplate(grassGltf.scene, 0.75);
+    } catch (err) {
+      console.warn("realtime_grass.glb", err);
+    }
   }
   try {
     const cloudGltf = await new Promise((resolve, reject) => {
