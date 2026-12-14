@@ -237,6 +237,9 @@ let pathLine = null;
 const obstacles = [];
 /** Ego registered so oncoming NPCs can path-change instead of driving through. */
 const egoObstacle = { s: 0, lat: 0, lane: 1, kind: "ego", x: 0, z: 0 };
+/** Yellow hardware warn band (labelled 30 cm) — ego only; hides after path-change. */
+let warnBand = null;
+let warnBandLabel = null;
 
 const state = {
   playing: true,
@@ -1221,6 +1224,103 @@ async function placeHardware(carLength = 1.95, carWidth = 0.85) {
   console.info("[hardware]", Object.keys(partMeshes), "children", hardwareRoot.children.length);
 }
 
+/** Build the ego-only yellow warn line + "30 cm" label (demo distance = WARN_M). */
+function createWarnBand() {
+  const root = new THREE.Group();
+  root.name = "warnBand30cm";
+  root.visible = false;
+
+  const half = 0.85;
+  const mat = new THREE.LineBasicMaterial({
+    color: 0xf5c518,
+    transparent: true,
+    opacity: 0.95,
+    depthTest: true,
+  });
+  const cross = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(-half, 0.06, 0),
+    new THREE.Vector3(half, 0.06, 0),
+  ]);
+  root.add(new THREE.Line(cross, mat));
+  // Short ticks so the band reads on the road, not only as a hairline
+  const tickL = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(-half, 0.06, -0.12),
+    new THREE.Vector3(-half, 0.06, 0.12),
+  ]);
+  const tickR = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(half, 0.06, -0.12),
+    new THREE.Vector3(half, 0.06, 0.12),
+  ]);
+  root.add(new THREE.Line(tickL, mat));
+  root.add(new THREE.Line(tickR, mat));
+
+  const glow = new THREE.Mesh(
+    new THREE.PlaneGeometry(half * 2.05, 0.14),
+    new THREE.MeshBasicMaterial({
+      color: 0xf5c518,
+      transparent: true,
+      opacity: 0.35,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    })
+  );
+  glow.rotation.x = -Math.PI / 2;
+  glow.position.y = 0.03;
+  root.add(glow);
+
+  const c = document.createElement("canvas");
+  c.width = 512;
+  c.height = 160;
+  const ctx = c.getContext("2d");
+  ctx.clearRect(0, 0, 512, 160);
+  ctx.fillStyle = "rgba(255, 248, 220, 0.94)";
+  roundRect(ctx, 24, 28, 464, 104, 16);
+  ctx.fill();
+  ctx.strokeStyle = "#d4a017";
+  ctx.lineWidth = 6;
+  roundRect(ctx, 24, 28, 464, 104, 16);
+  ctx.stroke();
+  ctx.fillStyle = "#8a6a00";
+  ctx.font = "700 56px Segoe UI, Helvetica Neue, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("30 cm", 256, 70);
+  ctx.fillStyle = "#a68520";
+  ctx.font = "600 26px Segoe UI, Helvetica Neue, sans-serif";
+  ctx.fillText("ultrasonic warn", 256, 108);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const spr = new THREE.Sprite(
+    new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false })
+  );
+  spr.scale.set(0.95, 0.3, 1);
+  spr.position.set(0, 0.55, 0);
+  root.add(spr);
+
+  scene.add(root);
+  warnBand = root;
+  warnBandLabel = spr;
+  return root;
+}
+
+/**
+ * Show the yellow 30 cm warn band while the autonomous car sees an obstacle /
+ * is path-changing; hide once the turn finishes and the lane is clear again.
+ */
+function updateWarnBand() {
+  if (!warnBand || !pathSamples.length) return;
+  // Ego only: visible while PATH CHANGE / SHORT BRAKE / mid-turn; gone on LANE FOLLOW
+  warnBand.visible = !!(state.ready && (state.mode !== "green" || state.laneChange));
+  if (!warnBand.visible) return;
+
+  // Place the band at the demo warn distance ahead (stands in for hardware 30 cm)
+  const markS = Math.min(pathLength - 1, state.s + WARN_M);
+  const pose = poseOnPath(markS, state.x, _poseB);
+  warnBand.position.set(pose.x, pose.y, pose.z);
+  warnBand.rotation.y = pose.yaw;
+  if (warnBandLabel) warnBandLabel.quaternion.copy(camera.quaternion);
+}
+
 function makeLabel(title, subtitle, color) {
   const c = document.createElement("canvas");
   c.width = 768;
@@ -1595,6 +1695,8 @@ async function loadAssets() {
 
   if (!obstacles.includes(egoObstacle)) obstacles.push(egoObstacle);
   updateEgoObstacle();
+  if (!warnBand) createWarnBand();
+  if (warnBand) warnBand.visible = false;
 
   // Default: chase from behind looking FORWARD down the tunnel
   userOrbiting = false;
@@ -2131,9 +2233,13 @@ function frame(now) {
 
     if (state.s >= pathLength - 6) resetSim();
 
+    updateWarnBand();
     updateChaseCamera(pose, dt);
   } else if (state.ready && !state.inspecting) {
+    if (warnBand) warnBand.visible = false;
     updateChaseCamera(poseOnPath(state.s, state.x, _poseA), dt);
+  } else if (warnBand && state.inspecting) {
+    warnBand.visible = false;
   }
 
   controls.update();
