@@ -610,24 +610,25 @@ function planNpc(npc, dt) {
 
   const threat = npcSenseAhead(npc);
   const range = threat.range;
-  const vehicle = isVehicleKind(threat.kind);
-  const warnAt = vehicle ? VEHICLE_WARN_TTC * npc.cruise : WARN_M;
-  const emergAt = vehicle ? VEHICLE_EMERGENCY_TTC * npc.cruise : EMERGENCY_M;
 
+  // Head-on with the autonomous car: keep this lane and keep moving.
+  // Ego owns the path-change so both cars do not freeze nose-to-nose.
+  if (threat.kind === "ego") {
+    npc.speed = npc.cruise * scale;
+    return 0;
+  }
+
+  // Barriers / cones / other same-direction traffic — weave or slow
+  const warnAt = WARN_M;
+  const emergAt = EMERGENCY_M;
   if (range <= warnAt) {
     const other = -npc.lane;
-    const lookLo = npc.s - Math.max(warnAt + 2, npc.cruise * LANE_CHANGE_S + 2.5);
-    // If the threat is the ego car already escaping into `other`, yield (brake) instead
-    // of both weaving into the same lane and still colliding.
-    const egoTarget = state.laneChange ? state.laneChange.to : state.x;
-    const egoTakingOther =
-      threat.kind === "ego" && Math.abs(egoTarget - other * laneW) < LANE_CLEAR_LAT * 0.9;
-    if (!egoTakingOther && npcLaneIsClear(npc, other, npc.s + 1.0, lookLo)) {
+    const lookLo = npc.s - Math.max(WARN_M + 2, npc.cruise * LANE_CHANGE_S + 2.5);
+    if (npcLaneIsClear(npc, other, npc.s + 1.0, lookLo)) {
       beginNpcLaneChange(npc, other, other * laneW);
       npc.speed = npc.cruise * 0.7 * scale;
-    } else if (range <= emergAt || vehicle) {
-      // Never drive through another car — stop until a gap opens
-      npc.speed = vehicle ? 0 : Math.max(0.12, npc.cruise * 0.22) * scale;
+    } else if (range <= emergAt) {
+      npc.speed = Math.max(0.12, npc.cruise * 0.22) * scale;
     } else {
       npc.speed = npc.cruise * 0.5 * scale;
     }
@@ -1751,36 +1752,35 @@ function planTarget(dt) {
     return;
   }
 
+  // Oncoming cars: warn earlier (TTC). Static barriers keep the short demo distances.
   const warnAt = vehicle ? VEHICLE_WARN_TTC * CRUISE : WARN_M;
   const emergAt = vehicle ? VEHICLE_EMERGENCY_TTC * CRUISE : EMERGENCY_M;
 
-  if (range <= emergAt) {
-    // Last chance: change path if the other lane is clear of barriers + oncoming
+  const tryEscape = (lookAhead) => {
     const other = -state.lane;
-    if (laneIsClear(other, state.s, state.s + Math.max(WARN_M, warnAt) + 2)) {
-      beginLaneChange(other, other * laneW);
-      setMode("amber");
-      state.targetSpeed = CRAWL * state.speedScale;
-      return;
-    }
+    if (!laneIsClear(other, state.s - 0.5, lookAhead)) return false;
+    beginLaneChange(other, other * laneW);
+    setMode("amber");
+    state.targetSpeed = AVOID_SPEED * state.speedScale;
+    return true;
+  };
+
+  if (range <= emergAt) {
+    const look = state.s + Math.max(WARN_M, warnAt) + 2;
+    // Same-lane oncoming: autonomous car must change path; only stop if escape is blocked
+    if (tryEscape(look)) return;
     setMode("red");
     state.targetSpeed = 0;
-    if (range <= emergAt * 0.55 || vehicle) state.brakeHold = vehicle ? 0.75 : 0.55;
+    if (!vehicle && range <= emergAt * 0.55) state.brakeHold = 0.55;
     return;
   }
 
   if (range <= warnAt) {
-    setMode("amber");
-    const other = -state.lane;
     const look = state.s + Math.max(warnAt + 2, state.speed * LANE_CHANGE_S + 2.5);
-    if (laneIsClear(other, state.s - 0.5, look)) {
-      beginLaneChange(other, other * laneW);
-      state.targetSpeed = AVOID_SPEED * state.speedScale;
-    } else {
-      // Vehicle ahead and no gap: stop — do not crawl into a head-on
-      state.targetSpeed = vehicle ? 0 : CRAWL * state.speedScale;
-      if (vehicle) setMode("red");
-    }
+    if (tryEscape(look)) return;
+    // Escape lane blocked (barrier/cone) — crawl; do not freeze solely for a same-lane car
+    setMode("amber");
+    state.targetSpeed = CRAWL * state.speedScale;
     return;
   }
 
