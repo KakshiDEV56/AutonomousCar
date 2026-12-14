@@ -23,9 +23,12 @@
     <header class="topbar">
       <div>
         <h1>Autonomous Vehicle with Obstacle Detection</h1>
-        <p class="sub">ECE · NIT Jalandhar · Anitesh Kumar &amp; Chetan Gururani</p>
+        <p class="sub">ECE · NIT Jalandhar · Anitesh Kumar &amp; Chetan Gururani · VAV-DIP</p>
       </div>
-      <div class="mode-pill" id="modePill">LANE FOLLOW</div>
+      <div class="topbar-actions">
+        <button type="button" class="ghost" id="btnArch" title="Full system architecture &amp; circuit">Architecture</button>
+        <div class="mode-pill" id="modePill">LANE FOLLOW</div>
+      </div>
     </header>
 
     <div class="layout">
@@ -94,9 +97,332 @@
         </section>
 
         <section class="foot">
-          <p>Car &amp; barriers run inside <code>tunnel_road_fit.glb</code> · mesh from <code>car_model/</code> · barriers <code>road_obstacles.glb</code>. Stack: ESP32-CAM → laptop PID → Nano safety → TB6612FNG.</p>
+          <p>Car &amp; barriers run inside <code>tunnel_road_fit.glb</code> · mesh from <code>car_model/</code> · barriers <code>road_obstacles.glb</code>. Stack: ESP32-CAM → laptop PID → Nano safety → TB6612FNG. Open <strong>Architecture</strong> for the full build plan and circuit.</p>
         </section>
       </aside>
+    </div>
+
+    <!-- Teacher-facing system architecture + circuit (full build story) -->
+    <div id="archView" class="arch-view hidden" aria-hidden="true" role="dialog" aria-labelledby="archTitle">
+      <div class="arch-shell">
+        <header class="arch-bar">
+          <div>
+            <p class="arch-kicker">VAV-DIP · ECE · NIT Jalandhar</p>
+            <h2 id="archTitle">System architecture &amp; hardware build</h2>
+            <p class="arch-sub">How the living model maps to the real vehicle: perception on the laptop, safety on the Nano, actuation through the TB6612.</p>
+          </div>
+          <button type="button" class="ghost" id="btnArchClose">Back to demo</button>
+        </header>
+
+        <div class="arch-scroll">
+          <section class="arch-block">
+            <h3>1. What we are building</h3>
+            <p>
+              A miniature differential-drive SUV that <strong>follows a lane from camera vision</strong> and
+              <strong>overrides that plan the instant ultrasonics report a close obstacle</strong>.
+              Vision and PID run on a laptop (classical OpenCV — no deep learning). Motor PWM, ultrasonic ranging,
+              short-brake, and status LEDs are owned only by an on-board Arduino Nano so a dropped Wi-Fi packet
+              can never drive the wheels into a collision.
+            </p>
+            <ul class="arch-points">
+              <li><strong>Perception</strong> — ESP32-CAM streams JPEG frames over UDP; laptop finds lane edges and computes steering error.</li>
+              <li><strong>Control</strong> — laptop PID outputs a steering command <span class="mono">u</span>; ESP32 forwards it over UART to the Nano.</li>
+              <li><strong>Safety</strong> — Nano reads HC-SR04 first every cycle; warn ≤30&nbsp;cm → path-change; emergency ≤12&nbsp;cm → short brake.</li>
+              <li><strong>Actuation</strong> — TB6612FNG H-bridge drives two geared DC motors from a 2S 18650 pack; LM2596 makes the 5&nbsp;V logic rail.</li>
+            </ul>
+          </section>
+
+          <section class="arch-block">
+            <h3>2. End-to-end architecture</h3>
+            <p class="arch-lead">Data flows left → right. The thick vertical bar is the hard safety cut: ultrasound always beats the network.</p>
+            <div class="arch-diagram" aria-label="System architecture diagram">
+              <svg viewBox="0 0 960 420" role="img" xmlns="http://www.w3.org/2000/svg">
+                <title>VAV-DIP system architecture</title>
+                <defs>
+                  <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                    <path d="M0 1 L9 5 L0 9 z" fill="#787774"/>
+                  </marker>
+                </defs>
+                <!-- Layer labels -->
+                <text x="48" y="28" fill="#787774" font-size="12" font-family="Segoe UI, sans-serif" font-weight="600">ON VEHICLE</text>
+                <text x="520" y="28" fill="#787774" font-size="12" font-family="Segoe UI, sans-serif" font-weight="600">OFFBOARD · LAPTOP</text>
+                <text x="48" y="250" fill="#787774" font-size="12" font-family="Segoe UI, sans-serif" font-weight="600">SAFETY + ACTUATION (Nano owns PWM)</text>
+
+                <!-- ESP32 -->
+                <rect x="40" y="48" width="170" height="88" rx="8" fill="#fff" stroke="#0f7b6c" stroke-width="1.5"/>
+                <text x="125" y="78" text-anchor="middle" fill="#0f7b6c" font-size="13" font-weight="700" font-family="Segoe UI, sans-serif">ESP32-CAM</text>
+                <text x="125" y="98" text-anchor="middle" fill="#37352f" font-size="11" font-family="Segoe UI, sans-serif">OV2640 capture</text>
+                <text x="125" y="116" text-anchor="middle" fill="#787774" font-size="10" font-family="Segoe UI, sans-serif">JPEG · UDP stream</text>
+
+                <!-- Arrow to laptop -->
+                <line x1="210" y1="92" x2="300" y2="92" stroke="#787774" stroke-width="1.5" marker-end="url(#arr)"/>
+                <text x="255" y="82" text-anchor="middle" fill="#787774" font-size="10" font-family="SFMono-Regular, monospace">UDP video</text>
+
+                <!-- Laptop -->
+                <rect x="300" y="48" width="200" height="88" rx="8" fill="#fff" stroke="#2383e2" stroke-width="1.5"/>
+                <text x="400" y="78" text-anchor="middle" fill="#2383e2" font-size="13" font-weight="700" font-family="Segoe UI, sans-serif">Laptop · OpenCV + PID</text>
+                <text x="400" y="98" text-anchor="middle" fill="#37352f" font-size="11" font-family="Segoe UI, sans-serif">Lane edges · error e · PID → u</text>
+                <text x="400" y="116" text-anchor="middle" fill="#787774" font-size="10" font-family="Segoe UI, sans-serif">Classical DSP (non-DL)</text>
+
+                <!-- Arrow steer back -->
+                <path d="M400 136 L400 168 L210 168 L210 136" fill="none" stroke="#787774" stroke-width="1.5" marker-end="url(#arr)"/>
+                <text x="310" y="160" text-anchor="middle" fill="#787774" font-size="10" font-family="SFMono-Regular, monospace">UDP steer u</text>
+
+                <!-- UART to Nano -->
+                <line x1="125" y1="136" x2="125" y2="268" stroke="#787774" stroke-width="1.5" marker-end="url(#arr)"/>
+                <text x="138" y="210" fill="#787774" font-size="10" font-family="SFMono-Regular, monospace">UART</text>
+                <text x="138" y="224" fill="#787774" font-size="10" font-family="Segoe UI, sans-serif">forward u</text>
+
+                <!-- Safety wall -->
+                <rect x="248" y="268" width="14" height="120" rx="3" fill="#e03e3e" opacity="0.18"/>
+                <text x="255" y="400" text-anchor="middle" fill="#e03e3e" font-size="10" font-weight="700" font-family="Segoe UI, sans-serif" transform="rotate(-90 255 400)">US FIRST</text>
+
+                <!-- Nano -->
+                <rect x="40" y="268" width="190" height="100" rx="8" fill="#fff" stroke="#2383e2" stroke-width="1.5"/>
+                <text x="135" y="298" text-anchor="middle" fill="#2383e2" font-size="13" font-weight="700" font-family="Segoe UI, sans-serif">Arduino Nano</text>
+                <text x="135" y="318" text-anchor="middle" fill="#37352f" font-size="11" font-family="Segoe UI, sans-serif">HC-SR04 → state machine</text>
+                <text x="135" y="336" text-anchor="middle" fill="#37352f" font-size="11" font-family="Segoe UI, sans-serif">Only MCU that writes PWM</text>
+                <text x="135" y="354" text-anchor="middle" fill="#787774" font-size="10" font-family="Segoe UI, sans-serif">green / amber / red LEDs</text>
+
+                <!-- HC-SR04 -->
+                <rect x="280" y="278" width="150" height="80" rx="8" fill="#fff" stroke="#cb912f" stroke-width="1.5"/>
+                <text x="355" y="308" text-anchor="middle" fill="#cb912f" font-size="12" font-weight="700" font-family="Segoe UI, sans-serif">HC-SR04 ×2</text>
+                <text x="355" y="328" text-anchor="middle" fill="#37352f" font-size="11" font-family="Segoe UI, sans-serif">L + R bumper</text>
+                <text x="355" y="346" text-anchor="middle" fill="#787774" font-size="10" font-family="Segoe UI, sans-serif">warn 30 cm · e-stop 12 cm</text>
+                <line x1="230" y1="318" x2="280" y2="318" stroke="#787774" stroke-width="1.5" marker-end="url(#arr)"/>
+
+                <!-- TB6612 -->
+                <rect x="470" y="278" width="160" height="80" rx="8" fill="#fff" stroke="#e03e3e" stroke-width="1.5"/>
+                <text x="550" y="308" text-anchor="middle" fill="#e03e3e" font-size="12" font-weight="700" font-family="Segoe UI, sans-serif">TB6612FNG</text>
+                <text x="550" y="328" text-anchor="middle" fill="#37352f" font-size="11" font-family="Segoe UI, sans-serif">Dual MOSFET H-bridge</text>
+                <text x="550" y="346" text-anchor="middle" fill="#787774" font-size="10" font-family="Segoe UI, sans-serif">PWM + DIR · short-brake</text>
+                <line x1="230" y1="340" x2="470" y2="318" stroke="#787774" stroke-width="1.5" marker-end="url(#arr)"/>
+
+                <!-- Motors -->
+                <rect x="670" y="278" width="150" height="80" rx="8" fill="#fff" stroke="#37352f" stroke-width="1.5"/>
+                <text x="745" y="308" text-anchor="middle" fill="#37352f" font-size="12" font-weight="700" font-family="Segoe UI, sans-serif">DC motors L / R</text>
+                <text x="745" y="328" text-anchor="middle" fill="#37352f" font-size="11" font-family="Segoe UI, sans-serif">Differential drive</text>
+                <text x="745" y="346" text-anchor="middle" fill="#787774" font-size="10" font-family="Segoe UI, sans-serif">AO1/AO2 · BO1/BO2</text>
+                <line x1="630" y1="318" x2="670" y2="318" stroke="#787774" stroke-width="1.5" marker-end="url(#arr)"/>
+
+                <!-- Power note -->
+                <rect x="670" y="48" width="250" height="88" rx="8" fill="#f7f6f3" stroke="rgba(55,53,47,0.16)"/>
+                <text x="795" y="78" text-anchor="middle" fill="#37352f" font-size="12" font-weight="700" font-family="Segoe UI, sans-serif">Power tree</text>
+                <text x="795" y="98" text-anchor="middle" fill="#37352f" font-size="11" font-family="Segoe UI, sans-serif">2S 18650 → VM 7.4 V (motors)</text>
+                <text x="795" y="116" text-anchor="middle" fill="#787774" font-size="10" font-family="Segoe UI, sans-serif">LM2596 → 5.0 V logic (Nano / CAM / US)</text>
+              </svg>
+            </div>
+          </section>
+
+          <section class="arch-block">
+            <h3>3. Safety state machine (hardware law)</h3>
+            <p>
+              Every Nano loop samples both ultrasonics <em>before</em> accepting a UART steering number.
+              The living demo colours (green / amber / red) match this table so the teacher can see which rule won.
+            </p>
+            <div class="arch-table-wrap">
+              <table class="arch-table">
+                <thead>
+                  <tr>
+                    <th>State</th>
+                    <th>Range (hardware)</th>
+                    <th>Action</th>
+                    <th>Who decides</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><span class="pill green">LANE FOLLOW</span></td>
+                    <td>&gt; 30 cm</td>
+                    <td>Apply laptop PID steering <span class="mono">u</span> as differential PWM</td>
+                    <td>Laptop plan, Nano executes</td>
+                  </tr>
+                  <tr>
+                    <td><span class="pill amber">PATH CHANGE</span></td>
+                    <td>≤ 30 cm and &gt; 12 cm</td>
+                    <td>Ignore / bias <span class="mono">u</span>; yaw away from blocked side; crawl</td>
+                    <td>Nano override</td>
+                  </tr>
+                  <tr>
+                    <td><span class="pill red">SHORT BRAKE</span></td>
+                    <td>≤ 12 cm</td>
+                    <td>Both H-bridge channels short-brake; red LED; hold until clear</td>
+                    <td>Nano only</td>
+                  </tr>
+                  <tr>
+                    <td><span class="pill red">UART FAILSAFE</span></td>
+                    <td>any / quiet bus</td>
+                    <td>If steer packets stop, treat as unsafe → brake / crawl</td>
+                    <td>Nano only</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="arch-note"><strong>Design rule:</strong> the ESP32 never drives motor pins. Camera bus occupies most ESP32-CAM GPIOs; splitting sensing/actuation onto the Nano keeps the safety loop local and deterministic.</p>
+          </section>
+
+          <section class="arch-block">
+            <h3>4. Circuit &amp; wiring diagram</h3>
+            <p class="arch-lead">
+              Planned vehicle harness. Shared GND across pack, buck, Nano, ESP32-CAM, ultrasonics, and TB6612.
+              Set the LM2596 to a metered <strong>5.0 V</strong> before connecting logic boards.
+            </p>
+            <div class="arch-diagram arch-diagram-tall" aria-label="Circuit wiring diagram">
+              <svg viewBox="0 0 960 560" role="img" xmlns="http://www.w3.org/2000/svg">
+                <title>VAV-DIP circuit wiring</title>
+                <!-- Battery -->
+                <rect x="40" y="40" width="140" height="70" rx="8" fill="#fff" stroke="#37352f" stroke-width="1.4"/>
+                <text x="110" y="68" text-anchor="middle" font-size="12" font-weight="700" fill="#37352f" font-family="Segoe UI, sans-serif">2S 18650</text>
+                <text x="110" y="88" text-anchor="middle" font-size="11" fill="#787774" font-family="Segoe UI, sans-serif">7.4 V nominal</text>
+
+                <line x1="180" y1="60" x2="230" y2="60" stroke="#e03e3e" stroke-width="2"/>
+                <text x="205" y="52" text-anchor="middle" font-size="10" fill="#e03e3e" font-family="SFMono-Regular, monospace">VM+</text>
+                <line x1="180" y1="90" x2="230" y2="90" stroke="#37352f" stroke-width="2"/>
+                <text x="205" y="108" text-anchor="middle" font-size="10" fill="#37352f" font-family="SFMono-Regular, monospace">GND</text>
+
+                <!-- Buck -->
+                <rect x="230" y="30" width="150" height="90" rx="8" fill="#fff" stroke="#6940a5" stroke-width="1.4"/>
+                <text x="305" y="58" text-anchor="middle" font-size="12" font-weight="700" fill="#6940a5" font-family="Segoe UI, sans-serif">LM2596 buck</text>
+                <text x="305" y="78" text-anchor="middle" font-size="11" fill="#37352f" font-family="Segoe UI, sans-serif">IN ← 7.4 V</text>
+                <text x="305" y="98" text-anchor="middle" font-size="11" fill="#37352f" font-family="Segoe UI, sans-serif">OUT → 5.0 V</text>
+
+                <line x1="380" y1="55" x2="430" y2="55" stroke="#0f7b6c" stroke-width="2"/>
+                <text x="405" y="46" text-anchor="middle" font-size="10" fill="#0f7b6c" font-family="SFMono-Regular, monospace">+5 V</text>
+
+                <!-- Split to boards -->
+                <line x1="430" y1="55" x2="430" y2="200" stroke="#0f7b6c" stroke-width="1.5"/>
+                <line x1="430" y1="55" x2="520" y2="55" stroke="#0f7b6c" stroke-width="1.5"/>
+                <line x1="430" y1="200" x2="520" y2="200" stroke="#0f7b6c" stroke-width="1.5"/>
+                <line x1="430" y1="140" x2="520" y2="140" stroke="#0f7b6c" stroke-width="1.5"/>
+
+                <!-- ESP32 -->
+                <rect x="520" y="20" width="180" height="70" rx="8" fill="#fff" stroke="#0f7b6c" stroke-width="1.4"/>
+                <text x="610" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="#0f7b6c" font-family="Segoe UI, sans-serif">ESP32-CAM</text>
+                <text x="610" y="68" text-anchor="middle" font-size="10" fill="#787774" font-family="Segoe UI, sans-serif">5 V · GND · U0TXD → Nano RX</text>
+
+                <!-- Nano -->
+                <rect x="520" y="110" width="200" height="90" rx="8" fill="#fff" stroke="#2383e2" stroke-width="1.4"/>
+                <text x="620" y="138" text-anchor="middle" font-size="12" font-weight="700" fill="#2383e2" font-family="Segoe UI, sans-serif">Arduino Nano</text>
+                <text x="620" y="158" text-anchor="middle" font-size="10" fill="#37352f" font-family="Segoe UI, sans-serif">5 V · GND · Vin unused</text>
+                <text x="620" y="178" text-anchor="middle" font-size="10" fill="#787774" font-family="SFMono-Regular, monospace">RX ← ESP32 TX (steer u)</text>
+
+                <!-- US -->
+                <rect x="520" y="220" width="200" height="70" rx="8" fill="#fff" stroke="#cb912f" stroke-width="1.4"/>
+                <text x="620" y="248" text-anchor="middle" font-size="12" font-weight="700" fill="#cb912f" font-family="Segoe UI, sans-serif">HC-SR04 L / R</text>
+                <text x="620" y="268" text-anchor="middle" font-size="10" fill="#787774" font-family="Segoe UI, sans-serif">Vcc 5 V · GND · Trig/Echo → Nano</text>
+
+                <!-- TB6612 -->
+                <rect x="40" y="200" width="200" height="120" rx="8" fill="#fff" stroke="#e03e3e" stroke-width="1.4"/>
+                <text x="140" y="228" text-anchor="middle" font-size="12" font-weight="700" fill="#e03e3e" font-family="Segoe UI, sans-serif">TB6612FNG</text>
+                <text x="140" y="248" text-anchor="middle" font-size="10" fill="#37352f" font-family="Segoe UI, sans-serif">VM ← pack · VCC ← 5 V</text>
+                <text x="140" y="266" text-anchor="middle" font-size="10" fill="#787774" font-family="SFMono-Regular, monospace">STBY · PWMA/B · AINx · BINx</text>
+                <text x="140" y="286" text-anchor="middle" font-size="10" fill="#787774" font-family="Segoe UI, sans-serif">AO1/AO2 · BO1/BO2 → motors</text>
+                <text x="140" y="304" text-anchor="middle" font-size="10" fill="#787774" font-family="Segoe UI, sans-serif">+ bulk C on VM</text>
+
+                <line x1="230" y1="75" x2="140" y2="200" stroke="#e03e3e" stroke-width="1.5" stroke-dasharray="4 3"/>
+                <line x1="430" y1="100" x2="240" y2="230" stroke="#0f7b6c" stroke-width="1.2" stroke-dasharray="4 3"/>
+                <line x1="520" y1="160" x2="240" y2="250" stroke="#2383e2" stroke-width="1.2"/>
+
+                <!-- Motors -->
+                <rect x="40" y="360" width="120" height="56" rx="8" fill="#fff" stroke="#37352f" stroke-width="1.4"/>
+                <text x="100" y="386" text-anchor="middle" font-size="12" font-weight="700" fill="#37352f" font-family="Segoe UI, sans-serif">Motor L</text>
+                <text x="100" y="404" text-anchor="middle" font-size="10" fill="#787774" font-family="SFMono-Regular, monospace">AO1 / AO2</text>
+                <rect x="180" y="360" width="120" height="56" rx="8" fill="#fff" stroke="#37352f" stroke-width="1.4"/>
+                <text x="240" y="386" text-anchor="middle" font-size="12" font-weight="700" fill="#37352f" font-family="Segoe UI, sans-serif">Motor R</text>
+                <text x="240" y="404" text-anchor="middle" font-size="10" fill="#787774" font-family="SFMono-Regular, monospace">BO1 / BO2</text>
+                <line x1="100" y1="320" x2="100" y2="360" stroke="#37352f" stroke-width="1.4"/>
+                <line x1="180" y1="320" x2="240" y2="360" stroke="#37352f" stroke-width="1.4"/>
+
+                <!-- LEDs -->
+                <rect x="360" y="360" width="200" height="56" rx="8" fill="#fff" stroke="#37352f" stroke-width="1.4"/>
+                <text x="460" y="386" text-anchor="middle" font-size="12" font-weight="700" fill="#37352f" font-family="Segoe UI, sans-serif">Status LEDs ×3</text>
+                <text x="460" y="404" text-anchor="middle" font-size="10" fill="#787774" font-family="Segoe UI, sans-serif">Green / amber / red + 330 Ω</text>
+                <line x1="520" y1="200" x2="460" y2="360" stroke="#2383e2" stroke-width="1.2"/>
+
+                <!-- Pin table as SVG text block -->
+                <rect x="600" y="310" width="320" height="220" rx="8" fill="#f7f6f3" stroke="rgba(55,53,47,0.16)"/>
+                <text x="760" y="338" text-anchor="middle" font-size="12" font-weight="700" fill="#37352f" font-family="Segoe UI, sans-serif">Planned Nano pin map</text>
+                <text x="620" y="362" font-size="11" fill="#37352f" font-family="SFMono-Regular, monospace">D2 / D3   US-L Trig / Echo</text>
+                <text x="620" y="380" font-size="11" fill="#37352f" font-family="SFMono-Regular, monospace">D10 / D11 US-R Trig / Echo</text>
+                <text x="620" y="398" font-size="11" fill="#37352f" font-family="SFMono-Regular, monospace">D5 / D4 / D7  PWMA AIN1 AIN2</text>
+                <text x="620" y="416" font-size="11" fill="#37352f" font-family="SFMono-Regular, monospace">D6 / D8 / D12 PWMB BIN1 BIN2</text>
+                <text x="620" y="434" font-size="11" fill="#37352f" font-family="SFMono-Regular, monospace">D9        TB6612 STBY (hold HIGH)</text>
+                <text x="620" y="452" font-size="11" fill="#37352f" font-family="SFMono-Regular, monospace">D13 / A2 / A3  G / A / R LEDs</text>
+                <text x="620" y="470" font-size="11" fill="#37352f" font-family="SFMono-Regular, monospace">RX (D0)   steer u from ESP32 TX</text>
+                <text x="620" y="494" font-size="10" fill="#787774" font-family="Segoe UI, sans-serif">Short-brake: PWM high, both DIR pins equal</text>
+                <text x="620" y="512" font-size="10" fill="#787774" font-family="Segoe UI, sans-serif">Fire L then R ultrasonics (no echo mix)</text>
+              </svg>
+            </div>
+          </section>
+
+          <section class="arch-block">
+            <h3>5. How we build it on hardware</h3>
+            <ol class="arch-steps">
+              <li>
+                <strong>Chassis &amp; mounts</strong> —
+                Print <span class="mono">chassis_base_plate</span>, <span class="mono">suv_body_shell</span>,
+                <span class="mono">camera_mount</span>, <span class="mono">ultrasonic_bracket</span> (PLA, 0.2&nbsp;mm).
+                Fit geared motors and wheels; leave M3 pads for Nano / TB6612.
+              </li>
+              <li>
+                <strong>Power first</strong> —
+                Assemble 2S 18650 holder → switch → TB6612 VM and LM2596 IN.
+                Trim buck to 5.00&nbsp;V with a meter, then feed Nano VIN/5V rail, ESP32-CAM 5&nbsp;V, and both HC-SR04 Vcc. Common GND everywhere.
+              </li>
+              <li>
+                <strong>Safety island</strong> —
+                Wire Nano ↔ TB6612 (PWM/DIR/STBY) and Nano ↔ HC-SR04 L/R. Flash the Nano safety loop alone; verify green/amber/red and short-brake on a blocked beam <em>before</em> connecting Wi-Fi steering.
+              </li>
+              <li>
+                <strong>Vision link</strong> —
+                Mount ESP32-CAM on the roof bracket. Stream UDP JPEG to the laptop OpenCV + PID pipeline; send steer <span class="mono">u</span> back; ESP32 UART-forwards to Nano RX. Confirm Nano still overrides when a hand blocks the ultrasonics.
+              </li>
+              <li>
+                <strong>Integrate &amp; demo</strong> —
+                Ghost-body living model (this app) mirrors the same states for teacher walkthrough; hardware demo uses the same warn 30&nbsp;cm / emergency 12&nbsp;cm policy.
+              </li>
+            </ol>
+          </section>
+
+          <section class="arch-block">
+            <h3>6. Bill of materials</h3>
+            <div class="arch-table-wrap">
+              <table class="arch-table">
+                <thead>
+                  <tr>
+                    <th>Part</th>
+                    <th>Role on the vehicle</th>
+                    <th>Notes</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr><td>ESP32-CAM (OV2640)</td><td>Forward vision, UDP video, UART bridge</td><td>Does not drive motors</td></tr>
+                  <tr><td>Arduino Nano</td><td>Safety override, ranging, PWM, LEDs</td><td>Only board allowed to write motors</td></tr>
+                  <tr><td>HC-SR04 ×2</td><td>Front bumper left / right ToF</td><td>Sequential trigger</td></tr>
+                  <tr><td>TB6612FNG</td><td>Dual H-bridge</td><td>VM from pack, VCC from 5&nbsp;V</td></tr>
+                  <tr><td>Geared DC motors ×2</td><td>Differential drive</td><td>≈6&nbsp;V class</td></tr>
+                  <tr><td>2S 18650 pack</td><td>7.4&nbsp;V motor rail</td><td>Bulk capacitor on VM</td></tr>
+                  <tr><td>LM2596 module</td><td>5.0&nbsp;V logic rail</td><td>Meter before connect</td></tr>
+                  <tr><td>LEDs + 330&nbsp;Ω ×3</td><td>Mode indicators</td><td>Green / amber / red</td></tr>
+                  <tr><td>Laptop (Python/OpenCV)</td><td>Lane detect + PID</td><td>Offboard; classical DSP</td></tr>
+                  <tr><td>3D-printed chassis pack</td><td>Body, mounts, brackets</td><td><span class="mono">hardware/print/</span></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="arch-block arch-block-last">
+            <h3>7. Mapping to this living demo</h3>
+            <p>
+              The tunnel scene is a visual stand-in for the lab track: barriers and cones are the ultrasonic targets,
+              green/amber/red match the Nano state table, and cabin photo-modules sit where the real boards will mount.
+              Use <em>Stop &amp; inspect</em> with ghost body for a parts walkthrough; use this Architecture page for the
+              full signal path, circuit, and build sequence when presenting to faculty.
+            </p>
+            <p class="arch-credit">Students: Anitesh Kumar (24104010), Chetan Gururani (24104018) · Guide: Dr. Robin Kalyan · ECE, NIT Jalandhar</p>
+          </section>
+        </div>
+      </div>
     </div>
   </div>
   <script type="module" src="sim.js"></script>

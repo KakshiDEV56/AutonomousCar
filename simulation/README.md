@@ -57,6 +57,7 @@ Open **http://127.0.0.1:8765/** and hard-refresh after edits.
 |---------|--------|
 | Play / Pause | Toggle motion |
 | Reset | Restart at path start + default forward camera |
+| Architecture | Full-screen teacher page: system diagram, safety table, circuit/wiring, pin map, BOM, build steps |
 | Stop & inspect | Freeze, ghost body, orbit cabin hardware |
 | Ghost body | See tray modules through the shell |
 | Speed slider | Demo speed scale |

@@ -44,6 +44,12 @@ html, body {
 }
 .sub { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
 
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 0 0 auto;
+}
 .mode-pill {
   flex: 0 0 auto;
   padding: 4px 10px;
@@ -353,6 +359,170 @@ button.ghost:hover { background: rgba(55, 53, 47, 0.06); }
   border-radius: 3px;
 }
 
+/* —— Architecture / circuit teacher view —— */
+.arch-view {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: rgba(55, 53, 47, 0.28);
+  backdrop-filter: blur(4px);
+  display: flex;
+  justify-content: center;
+  padding: 16px;
+  overflow: auto;
+}
+.arch-view.hidden { display: none; }
+.arch-shell {
+  width: min(980px, 100%);
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  box-shadow: 0 20px 60px rgba(15, 15, 15, 0.18);
+  overflow: hidden;
+}
+.arch-bar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+  flex: 0 0 auto;
+}
+.arch-kicker {
+  margin: 0 0 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.arch-bar h2 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+.arch-sub {
+  margin: 6px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+  max-width: 56ch;
+}
+.arch-scroll {
+  overflow: auto;
+  padding: 8px 20px 28px;
+  flex: 1;
+  min-height: 0;
+}
+.arch-block {
+  padding: 18px 0;
+  border-bottom: 1px solid var(--line);
+}
+.arch-block-last { border-bottom: 0; }
+.arch-block h3 {
+  margin: 0 0 10px;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+.arch-block p {
+  margin: 0 0 10px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--ink);
+}
+.arch-lead {
+  color: var(--muted) !important;
+  font-size: 13px !important;
+}
+.arch-points {
+  margin: 0;
+  padding: 0 0 0 1.15rem;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--ink);
+}
+.arch-points li { margin: 0 0 8px; }
+.arch-note {
+  margin-top: 12px !important;
+  padding: 10px 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  font-size: 13px !important;
+}
+.arch-diagram {
+  margin: 12px 0 4px;
+  padding: 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow-x: auto;
+}
+.arch-diagram svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-width: 640px;
+}
+.arch-diagram-tall svg { min-width: 720px; }
+.arch-table-wrap { overflow-x: auto; margin: 10px 0; }
+.arch-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.arch-table th,
+.arch-table td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+  line-height: 1.4;
+}
+.arch-table th {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  background: var(--panel);
+}
+.arch-table tbody tr:hover td { background: rgba(55, 53, 47, 0.03); }
+.pill {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.03em;
+}
+.pill.green { background: var(--green-bg); color: var(--green); }
+.pill.amber { background: var(--amber-bg); color: var(--amber); }
+.pill.red { background: var(--red-bg); color: var(--red); }
+.arch-steps {
+  margin: 0;
+  padding: 0 0 0 1.2rem;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--ink);
+}
+.arch-steps li { margin: 0 0 12px; padding-left: 4px; }
+.arch-credit {
+  margin-top: 16px !important;
+  font-size: 12px !important;
+  color: var(--muted) !important;
+}
+body.arch-open { overflow: hidden; }
+
 @media (max-width: 900px) {
   .layout {
     grid-template-columns: 1fr;
@@ -360,4 +530,7 @@ button.ghost:hover { background: rgba(55, 53, 47, 0.06); }
   }
   .panel { border-left: 0; border-top: 1px solid var(--line); }
   .topbar { flex-direction: column; align-items: flex-start; }
+  .arch-bar { flex-direction: column; }
+  .arch-view { padding: 8px; }
+  .arch-shell { max-height: calc(100vh - 16px); }
 }

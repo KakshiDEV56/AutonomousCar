@@ -182,17 +182,14 @@ headLight.target = headTarget;
 const partMeshes = {};
 const ledMeshes = {};
 const bodyMats = [];
-/** Wheel meshes spun around the car's lateral axle each frame. */
+/** Wheel spin pivots (local rotation.x) — not raw GLB meshes. */
 const wheelMeshes = [];
-/** Oncoming traffic: { root, wheels, s, lane, lat, speed, obstacle }. */
+/** Oncoming traffic: { root, wheels, s, lane, lat, speed, obstacle, laneChange }. */
 const npcCars = [];
-const _wheelAxle = new THREE.Vector3();
-const _wheelQuat = new THREE.Quaternion();
-const _npcQuat = new THREE.Quaternion();
-const _npcAxle = new THREE.Vector3();
 const _camLook = new THREE.Vector3();
 const _boxSize = new THREE.Vector3();
 const _boxCenter = new THREE.Vector3();
+const _wheelCenter = new THREE.Vector3();
 /** Reused path / pose results — never allocate these in the frame loop. */
 const _pathA = { s: 0, z: 0, x: 0, yaw: 0, halfW: 3, tx: 0, tz: -1 };
 const _pathB = { s: 0, z: 0, x: 0, yaw: 0, halfW: 3, tx: 0, tz: -1 };
@@ -269,12 +266,105 @@ function groundObject(obj) {
   obj.updateMatrixWorld(true);
 }
 
+/** True if this object or any ancestor name matches `re`. */
+function nameInAncestry(obj, re) {
+  for (let p = obj; p; p = p.parent) {
+    if (re.test((p.name || "").toLowerCase())) return true;
+  }
+  return false;
+}
+
+/**
+ * car.glb: nodes are roda.*/Retrovisor/carr, but mesh names are Plane.*/Cube.*
+ * and glass is material "VD" on the body. Classify by ancestry + material name.
+ */
+function classifyCarPart(o) {
+  if (nameInAncestry(o, /roda|wheel|tire|tyre|rim/)) return "wheel";
+  if (nameInAncestry(o, /retro|mirror|espec/)) return "mirror";
+  const name = (o.name || "").toLowerCase();
+  if (/glass|window|wind|vidro|para|screen|lens/.test(name)) return "glass";
+  const mats = Array.isArray(o.material) ? o.material : [o.material];
+  for (let i = 0; i < mats.length; i++) {
+    const mn = ((mats[i] && mats[i].name) || "").toLowerCase();
+    if (/^vd$|vidro|glass|window|windshield/.test(mn)) return "glass";
+  }
+  return "body";
+}
+
+/**
+ * Wrap each roda.* node in a centered pivot so tires spin with local rotation.x.
+ * Mesh-local axes and rotateOnWorldAxis were unreliable on this GLB.
+ */
+function wrapWheelPivots(root, out) {
+  const rodas = [];
+  root.traverse((o) => {
+    const n = (o.name || "").toLowerCase();
+    if (/^roda(\.\d+)?$/.test(n)) rodas.push(o);
+  });
+  root.updateMatrixWorld(true);
+  for (let i = 0; i < rodas.length; i++) {
+    const wheel = rodas[i];
+    const parent = wheel.parent;
+    if (!parent) continue;
+    const box = new THREE.Box3().setFromObject(wheel);
+    if (box.isEmpty()) continue;
+    box.getCenter(_wheelCenter);
+    parent.worldToLocal(_wheelCenter);
+    const pivot = new THREE.Group();
+    pivot.name = `${wheel.name}_spin`;
+    parent.add(pivot);
+    pivot.position.copy(_wheelCenter);
+    pivot.attach(wheel);
+    out.push(pivot);
+  }
+}
+
+function paintPartMaterial(m, part, role, bodyColor) {
+  if (!m) return m;
+  const mat = role === "npc" ? m.clone() : m;
+  if (part === "wheel") {
+    mat.transparent = false;
+    mat.opacity = 1;
+    mat.depthWrite = true;
+    mat.color = new THREE.Color(0x050505);
+    mat.roughness = 0.92;
+    mat.metalness = 0.05;
+    mat.emissive = new THREE.Color(0x000000);
+    if (mat.map) mat.map = null;
+    mat.needsUpdate = true;
+  } else if (role === "npc") {
+    mat.transparent = false;
+    mat.opacity = 1;
+    mat.depthWrite = true;
+    if (part === "glass" || part === "mirror") {
+      mat.color = new THREE.Color(0x050505);
+      mat.roughness = part === "glass" ? 0.12 : 0.35;
+      mat.metalness = part === "glass" ? 0.08 : 0.55;
+      mat.emissive = new THREE.Color(0x000000);
+      if (mat.map) mat.map = null;
+    } else {
+      mat.color = new THREE.Color(bodyColor);
+      mat.roughness = 0.45;
+      mat.metalness = 0.15;
+      if (mat.map) mat.map = null;
+    }
+    mat.needsUpdate = true;
+  } else {
+    bodyMats.push(mat);
+    mat.transparent = true;
+    mat.depthWrite = true;
+    mat.opacity = state.ghost ? GHOST_OPACITY : 1;
+  }
+  if (mat.map) mat.map.colorSpace = THREE.SRGBColorSpace;
+  return mat;
+}
+
 /**
  * Orient + scale car.glb. Ego uses ghostable bodyMats; NPCs get opaque paint.
  * @param {object} opts
  * @param {"ego"|"npc"} [opts.role]
  * @param {number} [opts.bodyColor] hex body paint for NPCs
- * @param {THREE.Mesh[]} [opts.wheelsOut] collect wheel meshes
+ * @param {THREE.Object3D[]} [opts.wheelsOut] collect wheel spin pivots
  */
 function fitAndOrientCar(sceneIn, opts = {}) {
   const role = opts.role || "ego";
@@ -314,54 +404,15 @@ function fitAndOrientCar(sceneIn, opts = {}) {
     if (!o.isMesh || !o.material) return;
     o.castShadow = true;
     o.receiveShadow = true;
-    const isWheel = /roda|wheel|tire|tyre|rim/.test(name);
-    const isGlass = /glass|window|wind|vidro|para|screen|lens/.test(name);
-    const isMirror = /retro|mirror|espec/.test(name);
+    const part = classifyCarPart(o);
     const srcMats = Array.isArray(o.material) ? o.material : [o.material];
-    const outMats = srcMats.map((orig) => {
-      if (!orig) return orig;
-      const m = role === "npc" ? orig.clone() : orig;
-      if (isWheel) {
-        m.transparent = false;
-        m.opacity = 1;
-        m.depthWrite = true;
-        m.color = new THREE.Color(0x050505);
-        m.roughness = 0.92;
-        m.metalness = 0.05;
-        m.emissive = new THREE.Color(0x000000);
-        if (m.map) m.map = null;
-        m.needsUpdate = true;
-      } else if (role === "npc") {
-        m.transparent = false;
-        m.opacity = 1;
-        m.depthWrite = true;
-        if (isGlass || isMirror) {
-          m.color = new THREE.Color(0x050505);
-          m.roughness = isGlass ? 0.15 : 0.35;
-          m.metalness = isGlass ? 0.1 : 0.55;
-          m.emissive = new THREE.Color(0x000000);
-          if (m.map) m.map = null;
-        } else {
-          m.color = new THREE.Color(bodyColor);
-          m.roughness = 0.45;
-          m.metalness = 0.15;
-          if (m.map) m.map = null;
-        }
-        m.needsUpdate = true;
-      } else {
-        bodyMats.push(m);
-        m.transparent = true;
-        m.depthWrite = true;
-        m.opacity = state.ghost ? GHOST_OPACITY : 1;
-      }
-      if (m.map) m.map.colorSpace = THREE.SRGBColorSpace;
-      return m;
-    });
+    const outMats = srcMats.map((orig) => paintPartMaterial(orig, part, role, bodyColor));
     o.material = Array.isArray(o.material) ? outMats : outMats[0];
-    if (isWheel) wheelsOut.push(o);
   });
 
-  // Measure tire radius from the first wheel bbox (after scale/ground)
+  wrapWheelPivots(wrapper, wheelsOut);
+
+  // Measure tire radius from the first wheel pivot bbox (after scale/ground)
   if (role === "ego" && wheelMeshes.length) {
     const wb = new THREE.Box3().setFromObject(wheelMeshes[0]);
     const ws = new THREE.Vector3();
@@ -418,39 +469,127 @@ function spawnNpcCars(carGltfScene) {
       lane: spec.lane,
       lat,
       speed: spec.speed,
+      cruise: spec.speed,
       obstacle,
+      laneChange: null,
     });
   });
 
   updateNpcCars(0);
-  console.info("[npc] oncoming ×2 (white + red), opposite direction");
+  console.info(`[npc] oncoming ×2, wheels=${npcCars.map((n) => n.wheels.length).join(",")}`);
+}
+
+/** Ahead range for an NPC traveling −s (obstacles with smaller s). */
+function npcSenseRange(npc) {
+  let best = 9;
+  for (let i = 0; i < obstacles.length; i++) {
+    const o = obstacles[i];
+    if (o === npc.obstacle) continue;
+    const ds = npc.s - (o.s ?? 0) - 1.0;
+    if (ds < 0) continue;
+    const obsLat = o.lat ?? (o.lane ?? 0) * Math.min(LANE_OFFSET, roadHalfWidth * 0.28);
+    if (Math.abs(obsLat - npc.lat) > LANE_CLEAR_LAT) continue;
+    best = Math.min(best, ds);
+  }
+  return best;
+}
+
+/** Other lane clear along NPC travel (−s) between sHi (near) and sLo (far ahead). */
+function npcLaneIsClear(npc, laneId, sHi, sLo) {
+  const laneLat = laneId * Math.min(LANE_OFFSET, pathAtS(npc.s, _pathA).halfW * 0.28);
+  const lo = Math.min(sHi, sLo);
+  const hi = Math.max(sHi, sLo);
+  for (let i = 0; i < obstacles.length; i++) {
+    const o = obstacles[i];
+    if (o === npc.obstacle) continue;
+    const obsLat = o.lat ?? (o.lane ?? 0) * Math.min(LANE_OFFSET, roadHalfWidth * 0.28);
+    if (Math.abs(obsLat - laneLat) > LANE_CLEAR_LAT * 0.85) continue;
+    const os = o.s ?? 0;
+    if (os >= lo - 0.5 && os <= hi + 0.5) return false;
+  }
+  return true;
+}
+
+function beginNpcLaneChange(npc, laneTo, latTo) {
+  if (npc.laneChange) return;
+  if (npc.lane === laneTo && Math.abs(npc.lat - latTo) < 0.05) return;
+  npc.laneChange = {
+    from: npc.lat,
+    to: latTo,
+    t: 0,
+    duration: LANE_CHANGE_S / Math.max(0.7, state.speedScale || 1),
+    laneTo,
+  };
+}
+
+function planNpc(npc, dt) {
+  const scale = state.speedScale || 1;
+  const laneW = Math.min(LANE_OFFSET, pathAtS(npc.s, _pathA).halfW * 0.28);
+
+  if (npc.laneChange) {
+    const lc = npc.laneChange;
+    lc.t += dt;
+    const u = smoothstep(lc.t / Math.max(lc.duration, 0.01));
+    npc.lat = lerp(lc.from, lc.to, u);
+    const steer = Math.sin(u * Math.PI) * Math.sign(lc.to - lc.from || 1) * 0.42;
+    npc.speed = npc.cruise * 0.72 * scale;
+    if (lc.t >= lc.duration) {
+      npc.lat = lc.to;
+      npc.lane = lc.laneTo;
+      npc.laneChange = null;
+      npc.speed = npc.cruise * scale;
+      return 0;
+    }
+    return steer;
+  }
+
+  const range = npcSenseRange(npc);
+  if (range <= WARN_M) {
+    const other = -npc.lane;
+    const lookLo = npc.s - Math.max(WARN_M + 1.5, npc.cruise * LANE_CHANGE_S + 1.2);
+    if (npcLaneIsClear(npc, other, npc.s + 0.5, lookLo)) {
+      beginNpcLaneChange(npc, other, other * laneW);
+      npc.speed = npc.cruise * 0.72 * scale;
+    } else if (range <= EMERGENCY_M) {
+      npc.speed = Math.max(0.15, npc.cruise * 0.25) * scale;
+    } else {
+      npc.speed = npc.cruise * 0.55 * scale;
+    }
+  } else {
+    npc.speed = npc.cruise * scale;
+  }
+  return 0;
 }
 
 function updateNpcCars(dt) {
   if (!npcCars.length || !pathSamples.length) return;
-  const scale = state.speedScale || 1;
+  const moving = dt > 0 && state.playing && !state.inspecting;
   for (let i = 0; i < npcCars.length; i++) {
     const npc = npcCars[i];
-    if (dt > 0 && state.playing && !state.inspecting) {
-      npc.s -= npc.speed * scale * dt;
-      if (npc.s < 8) npc.s = pathLength - 10;
+    let steerBump = 0;
+    if (moving) {
+      steerBump = planNpc(npc, dt);
+      npc.s -= npc.speed * dt;
+      if (npc.s < 8) {
+        npc.s = pathLength - 10;
+        npc.laneChange = null;
+      }
     }
     const pose = poseOnPath(npc.s, npc.lat, _poseB);
     npc.root.position.set(pose.x, pose.y, pose.z);
-    // Face opposite travel (+π) so they come toward the ego car
-    npc.root.rotation.y = pose.yaw + Math.PI;
+    // Face opposite travel (+π); yaw into the lane change so it is not a slide
+    npc.root.rotation.y = pose.yaw + Math.PI - steerBump;
+    npc.root.rotation.z = -steerBump * 0.5;
     npc.obstacle.s = npc.s;
     npc.obstacle.lat = npc.lat;
     npc.obstacle.lane = npc.lane;
     npc.obstacle.x = pose.x;
     npc.obstacle.z = pose.z;
 
-    if (dt > 0 && state.playing && !state.inspecting) {
-      npc.root.getWorldQuaternion(_npcQuat);
-      _npcAxle.set(1, 0, 0).applyQuaternion(_npcQuat);
-      const spin = (npc.speed * scale / Math.max(wheelRadius, 0.05)) * dt;
+    if (moving) {
+      const spin = (Math.abs(npc.speed) / Math.max(wheelRadius, 0.05)) * dt;
       for (let w = 0; w < npc.wheels.length; w++) {
-        npc.wheels[w].rotateOnWorldAxis(_npcAxle, spin);
+        npc.wheels[w].rotation.x += spin;
       }
     }
   }
@@ -1551,10 +1690,16 @@ function resetSim() {
   document.getElementById("btnStopInspect").textContent = "Stop & inspect";
   carRoot.position.set(pose.x, pose.y, pose.z);
   carRoot.rotation.y = state.yaw;
+  carRoot.rotation.z = 0;
   // Respawn oncoming cars ahead on the path
   const fracs = [0.42, 0.68];
   npcCars.forEach((npc, i) => {
     npc.s = THREE.MathUtils.clamp(pathLength * (fracs[i] ?? 0.5), 20, pathLength - 20);
+    npc.laneChange = null;
+    const laneW = Math.min(LANE_OFFSET, roadHalfWidth * 0.28);
+    npc.lane = i === 0 ? -1 : 1;
+    npc.lat = npc.lane * laneW;
+    npc.speed = npc.cruise;
   });
   updateNpcCars(0);
   setForwardCamera(pose);
@@ -1676,6 +1821,34 @@ document.getElementById("speed").addEventListener("input", (e) => {
 });
 document.getElementById("ghostBody").addEventListener("change", (e) => applyGhost(e.target.checked));
 
+/** Architecture panel — pause demo while teacher reads diagrams. */
+const archView = document.getElementById("archView");
+let archWasPlaying = false;
+function setArchOpen(open) {
+  if (!archView) return;
+  archView.classList.toggle("hidden", !open);
+  archView.setAttribute("aria-hidden", open ? "false" : "true");
+  document.body.classList.toggle("arch-open", open);
+  if (open) {
+    archWasPlaying = state.playing;
+    state.playing = false;
+    document.getElementById("btnPlay").textContent = "Play";
+  } else if (archWasPlaying && !state.inspecting) {
+    state.playing = true;
+    document.getElementById("btnPlay").textContent = "Pause";
+  }
+}
+document.getElementById("btnArch")?.addEventListener("click", () => setArchOpen(true));
+document.getElementById("btnArchClose")?.addEventListener("click", () => setArchOpen(false));
+archView?.addEventListener("click", (e) => {
+  if (e.target === archView) setArchOpen(false);
+});
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && archView && !archView.classList.contains("hidden")) {
+    setArchOpen(false);
+  }
+});
+
 const raycaster = new THREE.Raycaster();
 const pointer = new THREE.Vector2();
 
@@ -1761,8 +1934,8 @@ function frame(now) {
       lc.t += dt;
       const u = smoothstep(lc.t / Math.max(lc.duration, 0.01));
       state.x = lerp(lc.from, lc.to, u);
-      // Slight nose yaw into the turn while changing lanes
-      steerBump = Math.sin(u * Math.PI) * Math.sign(lc.to - lc.from || 1) * 0.18;
+      // Stronger nose yaw + bank so the path-change reads as a turn, not a slide
+      steerBump = Math.sin(u * Math.PI) * Math.sign(lc.to - lc.from || 1) * 0.42;
       state.steer = steerBump;
       if (lc.t >= lc.duration) {
         state.x = lc.to;
@@ -1787,13 +1960,12 @@ function frame(now) {
 
     carRoot.position.set(pose.x, pose.y, pose.z);
     carRoot.rotation.y = state.yaw;
+    carRoot.rotation.z = lerp(carRoot.rotation.z, -steerBump * 0.55, Math.min(1, 10 * dt));
 
-    // Spin tires around the car's lateral axle (works even when mesh local axes differ)
-    carRoot.getWorldQuaternion(_wheelQuat);
-    _wheelAxle.set(1, 0, 0).applyQuaternion(_wheelQuat);
+    // Spin tire pivots on local X (roda nodes wrapped in centered groups)
     const spin = (state.speed / Math.max(wheelRadius, 0.05)) * dt;
     for (let i = 0; i < wheelMeshes.length; i++) {
-      wheelMeshes[i].rotateOnWorldAxis(_wheelAxle, spin);
+      wheelMeshes[i].rotation.x += spin;
     }
 
     if (state.s >= pathLength - 6) resetSim();
