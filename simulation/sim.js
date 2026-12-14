@@ -1994,10 +1994,10 @@ function planTarget(dt) {
   const warnAt = vehicle ? VEHICLE_WARN_TTC * CRUISE : WARN_M;
   const emergAt = vehicle ? VEHICLE_EMERGENCY_TTC * CRUISE : EMERGENCY_M;
 
-  const tryEscape = (lookAhead) => {
+  const tryEscape = (lookAhead, opts = {}) => {
     const other = -state.lane;
-    // Escape lane: ignore the oncoming car still sitting in *our* lane (it holds / yields)
-    if (!laneIsClear(other, state.s - 0.5, lookAhead)) return false;
+    // Head-on: always weave (same-line NPC yields; statics handled after). Else need a clear corridor.
+    if (!opts.headOn && !laneIsClear(other, state.s - 0.5, lookAhead)) return false;
     beginLaneChange(other, other * laneW);
     setMode("amber");
     state.targetSpeed = AVOID_SPEED * state.speedScale;
@@ -2005,20 +2005,21 @@ function planTarget(dt) {
   };
 
   if (vehicle && range <= warnAt) {
-    // 1) both effectively stop on the shared line  2) ego changes lane  3) NPC resumes later
+    // Demo law: both stop → ego weaves to the other lane → oncoming resumes in its lane
     const look = state.s + Math.max(warnAt + 2, state.speed * LANE_CHANGE_S + 2.5);
-    if (tryEscape(look)) return;
-    setMode("red");
+    tryEscape(look, { headOn: true });
+    // Hold along-track while sharing the yielder's line (lateral weave still runs)
     state.targetSpeed = 0;
+    if (!state.laneChange) setMode("red");
     return;
   }
 
   if (range <= emergAt) {
     const look = state.s + Math.max(WARN_M, warnAt) + 2;
-    if (tryEscape(look)) return;
+    if (tryEscape(look, { headOn: vehicle })) return;
     setMode("red");
     state.targetSpeed = 0;
-    if (range <= emergAt * 0.55) state.brakeHold = 0.55;
+    if (!vehicle && range <= emergAt * 0.55) state.brakeHold = 0.55;
     return;
   }
 
