@@ -59,8 +59,8 @@
             <button id="btnReset" type="button" class="ghost">Reset</button>
           </div>
           <label class="slider">
-            Speed
-            <input id="speed" type="range" min="0.4" max="1.6" step="0.05" value="1" />
+            <span class="slider-label">Speed <span id="speedVal" class="mono">1.00×</span></span>
+            <input id="speed" type="range" min="0.25" max="2.5" step="0.05" value="1" />
           </label>
           <label class="check">
             <input id="ghostBody" type="checkbox" checked />
@@ -133,7 +133,50 @@
           </section>
 
           <section class="arch-block">
-            <h3>2. End-to-end architecture</h3>
+            <h3>2. Hardware we are using</h3>
+            <p class="arch-lead">
+              Lab photos of the boards that go on the cabin tray. These are the same modules shown in the living demo (ghost body / Stop &amp; inspect).
+            </p>
+            <div class="arch-hw-grid">
+              <figure class="arch-hw-card">
+                <img src="./assets/hardware/esp32-cam.jpg" alt="ESP32-CAM with OV2640 module" width="640" height="480" loading="lazy" />
+                <figcaption>
+                  <h4>ESP32-CAM (OV2640)</h4>
+                  <p>Forward vision · JPEG over Wi-Fi/UDP · UART bridge of steer <span class="mono">u</span> to the Nano. Does not drive motors.</p>
+                </figcaption>
+              </figure>
+              <figure class="arch-hw-card">
+                <img src="./assets/hardware/nano.jpg" alt="Arduino Nano microcontroller board" width="640" height="480" loading="lazy" />
+                <figcaption>
+                  <h4>Arduino Nano</h4>
+                  <p>Safety override · HC-SR04 ranging · only MCU allowed to write motor PWM and short-brake.</p>
+                </figcaption>
+              </figure>
+              <figure class="arch-hw-card">
+                <img src="./assets/hardware/hcsr04.jpg" alt="HC-SR04 ultrasonic distance sensor" width="640" height="480" loading="lazy" />
+                <figcaption>
+                  <h4>HC-SR04 ×2</h4>
+                  <p>Front bumper left/right 40&nbsp;kHz ToF. Hardware law: warn ≤30&nbsp;cm · emergency ≤12&nbsp;cm.</p>
+                </figcaption>
+              </figure>
+              <figure class="arch-hw-card">
+                <img src="./assets/hardware/tb6612.jpg" alt="TB6612FNG dual motor driver board" width="640" height="480" loading="lazy" />
+                <figcaption>
+                  <h4>TB6612FNG</h4>
+                  <p>Dual MOSFET H-bridge · PWMA/B + direction · VM from 2S pack · short-brake on both channels.</p>
+                </figcaption>
+              </figure>
+            </div>
+            <ul class="arch-hw-more">
+              <li><strong>Geared DC motors ×2</strong><span>Differential drive, ≈6&nbsp;V class, through AO1/AO2 and BO1/BO2.</span></li>
+              <li><strong>2S 18650 pack</strong><span>Nominal 7.4&nbsp;V motor rail (VM) with bulk capacitor for inrush.</span></li>
+              <li><strong>LM2596 buck</strong><span>Trims pack voltage to a metered 5.0&nbsp;V logic rail for Nano / CAM / ultrasonics.</span></li>
+              <li><strong>Status LEDs ×3</strong><span>Green lane-follow · amber path-change · red short-brake (+330&nbsp;Ω).</span></li>
+            </ul>
+          </section>
+
+          <section class="arch-block">
+            <h3>3. End-to-end architecture</h3>
             <p class="arch-lead">Data flows left → right. The thick vertical bar is the hard safety cut: ultrasound always beats the network.</p>
             <div class="arch-diagram" aria-label="System architecture diagram">
               <svg viewBox="0 0 960 420" role="img" xmlns="http://www.w3.org/2000/svg">
@@ -215,7 +258,7 @@
           </section>
 
           <section class="arch-block">
-            <h3>3. Safety state machine (hardware law)</h3>
+            <h3>4. Safety state machine (hardware law)</h3>
             <p>
               Every Nano loop samples both ultrasonics <em>before</em> accepting a UART steering number.
               The living demo colours (green / amber / red) match this table so the teacher can see which rule won.
@@ -262,7 +305,7 @@
           </section>
 
           <section class="arch-block">
-            <h3>4. Circuit &amp; wiring diagram</h3>
+            <h3>5. Circuit &amp; wiring diagram</h3>
             <p class="arch-lead">
               Planned vehicle harness. Shared GND across pack, buck, Nano, ESP32-CAM, ultrasonics, and TB6612.
               Set the LM2596 to a metered <strong>5.0 V</strong> before connecting logic boards.
@@ -356,7 +399,7 @@
           </section>
 
           <section class="arch-block">
-            <h3>5. How we build it on hardware</h3>
+            <h3>6. How we build it on hardware</h3>
             <ol class="arch-steps">
               <li>
                 <strong>Chassis &amp; mounts</strong> —
@@ -385,34 +428,43 @@
           </section>
 
           <section class="arch-block">
-            <h3>6. Bill of materials</h3>
+            <h3>7. Bill of materials</h3>
             <div class="arch-table-wrap">
               <table class="arch-table">
                 <thead>
                   <tr>
+                    <th></th>
                     <th>Part</th>
                     <th>Role on the vehicle</th>
                     <th>Notes</th>
                   </tr>
                 </thead>
                 <tbody>
-                  <tr><td>ESP32-CAM (OV2640)</td><td>Forward vision, UDP video, UART bridge</td><td>Does not drive motors</td></tr>
-                  <tr><td>Arduino Nano</td><td>Safety override, ranging, PWM, LEDs</td><td>Only board allowed to write motors</td></tr>
-                  <tr><td>HC-SR04 ×2</td><td>Front bumper left / right ToF</td><td>Sequential trigger</td></tr>
-                  <tr><td>TB6612FNG</td><td>Dual H-bridge</td><td>VM from pack, VCC from 5&nbsp;V</td></tr>
-                  <tr><td>Geared DC motors ×2</td><td>Differential drive</td><td>≈6&nbsp;V class</td></tr>
-                  <tr><td>2S 18650 pack</td><td>7.4&nbsp;V motor rail</td><td>Bulk capacitor on VM</td></tr>
-                  <tr><td>LM2596 module</td><td>5.0&nbsp;V logic rail</td><td>Meter before connect</td></tr>
-                  <tr><td>LEDs + 330&nbsp;Ω ×3</td><td>Mode indicators</td><td>Green / amber / red</td></tr>
-                  <tr><td>Laptop (Python/OpenCV)</td><td>Lane detect + PID</td><td>Offboard; classical DSP</td></tr>
-                  <tr><td>3D-printed chassis pack</td><td>Body, mounts, brackets</td><td><span class="mono">hardware/print/</span></td></tr>
+                  <tr>
+                    <td><img class="arch-bom-thumb" src="./assets/hardware/esp32-cam.jpg" alt="" width="72" height="54" loading="lazy" /></td>
+                    <td>ESP32-CAM (OV2640)</td><td>Forward vision, UDP video, UART bridge</td><td>Does not drive motors</td></tr>
+                  <tr>
+                    <td><img class="arch-bom-thumb" src="./assets/hardware/nano.jpg" alt="" width="72" height="54" loading="lazy" /></td>
+                    <td>Arduino Nano</td><td>Safety override, ranging, PWM, LEDs</td><td>Only board allowed to write motors</td></tr>
+                  <tr>
+                    <td><img class="arch-bom-thumb" src="./assets/hardware/hcsr04.jpg" alt="" width="72" height="54" loading="lazy" /></td>
+                    <td>HC-SR04 ×2</td><td>Front bumper left / right ToF</td><td>Sequential trigger</td></tr>
+                  <tr>
+                    <td><img class="arch-bom-thumb" src="./assets/hardware/tb6612.jpg" alt="" width="72" height="54" loading="lazy" /></td>
+                    <td>TB6612FNG</td><td>Dual H-bridge</td><td>VM from pack, VCC from 5&nbsp;V</td></tr>
+                  <tr><td></td><td>Geared DC motors ×2</td><td>Differential drive</td><td>≈6&nbsp;V class</td></tr>
+                  <tr><td></td><td>2S 18650 pack</td><td>7.4&nbsp;V motor rail</td><td>Bulk capacitor on VM</td></tr>
+                  <tr><td></td><td>LM2596 module</td><td>5.0&nbsp;V logic rail</td><td>Meter before connect</td></tr>
+                  <tr><td></td><td>LEDs + 330&nbsp;Ω ×3</td><td>Mode indicators</td><td>Green / amber / red</td></tr>
+                  <tr><td></td><td>Laptop (Python/OpenCV)</td><td>Lane detect + PID</td><td>Offboard; classical DSP</td></tr>
+                  <tr><td></td><td>3D-printed chassis pack</td><td>Body, mounts, brackets</td><td><span class="mono">hardware/print/</span></td></tr>
                 </tbody>
               </table>
             </div>
           </section>
 
           <section class="arch-block arch-block-last">
-            <h3>7. Mapping to this living demo</h3>
+            <h3>8. Mapping to this living demo</h3>
             <p>
               The tunnel scene is a visual stand-in for the lab track: barriers and cones are the ultrasonic targets,
               green/amber/red match the Nano state table, and cabin photo-modules sit where the real boards will mount.
