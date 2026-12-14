@@ -224,6 +224,8 @@ let hoverPartId = null;
 let barrierTemplate = null;
 /** Sketchfab Obstacle conus (AAAndrey) — fitted upright ~0.78 m. */
 let coneTemplate = null;
+/** concrete_obstacle.glb — block on the path. */
+let concreteTemplate = null;
 /** Sketchfab Victorian street lamp (wallstreetgoat) — fitted ~3.4 m. */
 let streetLightTemplate = null;
 let roadSurfaceY = 0;
@@ -488,6 +490,7 @@ function spawnNpcCars(carGltfScene) {
       cruise: spec.speed,
       obstacle,
       laneChange: null,
+      yieldForEgo: false,
     });
   });
 
@@ -495,7 +498,18 @@ function spawnNpcCars(carGltfScene) {
   console.info(`[npc] oncoming ×2, wheels=${npcCars.map((n) => n.wheels.length).join(",")}`);
 }
 
-/** Lateral corridor a dynamic agent currently occupies (includes lane-change target). */
+/** Live lateral offset (current pose — for same-lane / no-pass checks). */
+function liveLat(o) {
+  if (o.kind === "ego") return state.x;
+  if (o.kind === "npc") {
+    for (let i = 0; i < npcCars.length; i++) {
+      if (npcCars[i].obstacle === o) return npcCars[i].lat;
+    }
+  }
+  return o.lat ?? (o.lane ?? 0) * Math.min(LANE_OFFSET, roadHalfWidth * 0.28);
+}
+
+/** Lateral corridor reserved by a dynamic agent (includes lane-change target). */
 function agentLat(o) {
   if (o.kind === "ego") {
     if (state.laneChange) return state.laneChange.to;
@@ -516,6 +530,11 @@ function isVehicleKind(kind) {
   return kind === "npc" || kind === "ego";
 }
 
+/** True while ego still overlaps this NPC's lane enough that they must not pass. */
+function egoStillInNpcLane(npc) {
+  return Math.abs(state.x - npc.lat) <= LANE_CLEAR_LAT;
+}
+
 /**
  * Ahead threat for an NPC traveling −s.
  * Vehicles use time-to-collision so head-ons trigger a path-change early.
@@ -529,7 +548,7 @@ function npcSenseAhead(npc) {
     if (o === npc.obstacle) continue;
     const ds = npc.s - (o.s ?? 0) - CAR_HALF_LEN;
     if (ds < -0.4) continue;
-    if (Math.abs(agentLat(o) - npc.lat) > LANE_CLEAR_LAT) continue;
+    if (Math.abs(liveLat(o) - npc.lat) > LANE_CLEAR_LAT) continue;
     let range = Math.max(0, ds);
     if (isVehicleKind(o.kind)) {
       // Ego (and any +s traveler) closes; other −s NPCs are same-direction.
@@ -614,23 +633,27 @@ function planNpc(npc, dt) {
   const threat = npcSenseAhead(npc);
   const range = threat.range;
 
-  // Head-on with the autonomous car: keep this lane and keep moving.
-  // Ego owns the path-change so both cars do not freeze nose-to-nose.
+  // Same-line head-on with ego: STOP and hold this lane until ego has woven clear,
+  // then resume — never drive through the autonomous car.
   if (threat.kind === "ego") {
+    if (egoStillInNpcLane(npc) || range <= VEHICLE_WARN_TTC * npc.cruise) {
+      npc.yieldForEgo = true;
+      npc.speed = 0;
+      return 0;
+    }
+    npc.yieldForEgo = false;
     npc.speed = npc.cruise * scale;
     return 0;
   }
 
   // Barriers / cones / other same-direction traffic — weave or slow
-  const warnAt = WARN_M;
-  const emergAt = EMERGENCY_M;
-  if (range <= warnAt) {
+  if (range <= WARN_M) {
     const other = -npc.lane;
     const lookLo = npc.s - Math.max(WARN_M + 2, npc.cruise * LANE_CHANGE_S + 2.5);
     if (npcLaneIsClear(npc, other, npc.s + 1.0, lookLo)) {
       beginNpcLaneChange(npc, other, other * laneW);
       npc.speed = npc.cruise * 0.7 * scale;
-    } else if (range <= emergAt) {
+    } else if (range <= EMERGENCY_M) {
       npc.speed = Math.max(0.12, npc.cruise * 0.22) * scale;
     } else {
       npc.speed = npc.cruise * 0.5 * scale;
@@ -639,6 +662,48 @@ function planNpc(npc, dt) {
     npc.speed = npc.cruise * scale;
   }
   return 0;
+}
+
+/**
+ * Keep ego and NPCs from sliding through each other on the same line.
+ * Zeros closing speed and clamps along-track s so shells never occupy the same gap
+ * (one frame of high relative speed must not tunnel past minGap).
+ */
+function enforceNoPassThrough() {
+  const minGap = CAR_HALF_LEN * 2.35;
+  let npcPoseDirty = false;
+  for (let i = 0; i < npcCars.length; i++) {
+    const npc = npcCars[i];
+    if (Math.abs(npc.lat - state.x) > LANE_CLEAR_LAT) continue;
+    const gap = npc.s - state.s; // >0: NPC still ahead of ego along +s
+    if (Math.abs(gap) >= minGap) continue;
+
+    // Separate about the midpoint; preserve who was ahead when possible
+    const mid = (npc.s + state.s) * 0.5;
+    if (gap >= 0) {
+      state.s = mid - minGap * 0.5;
+      npc.s = mid + minGap * 0.5;
+    } else {
+      // Already crossed on paper — push back apart without swapping order
+      state.s = mid + minGap * 0.5;
+      npc.s = mid - minGap * 0.5;
+    }
+    state.speed = 0;
+    if (state.targetSpeed > 0 && !state.laneChange) state.targetSpeed = 0;
+    npc.speed = 0;
+    npc.yieldForEgo = true;
+    npc.obstacle.s = npc.s;
+    npcPoseDirty = true;
+  }
+  if (npcPoseDirty) {
+    for (let i = 0; i < npcCars.length; i++) {
+      const npc = npcCars[i];
+      const pose = poseOnPath(npc.s, npc.lat, _poseB);
+      npc.root.position.set(pose.x, pose.y, pose.z);
+      npc.obstacle.x = pose.x;
+      npc.obstacle.z = pose.z;
+    }
+  }
 }
 
 function updateEgoObstacle() {
@@ -1391,7 +1456,7 @@ function applyGhost(on) {
 
 /**
  * Place a road obstacle template on the curved path and register it for sensing.
- * @param {"barrier"|"cone"} kind
+ * @param {"barrier"|"cone"|"concrete"} kind
  */
 function placePathObstacle(template, p, opts = {}) {
   const laneLat = Math.min(LANE_OFFSET, roadHalfWidth * 0.28);
@@ -1497,6 +1562,57 @@ function spawnCones() {
   placements.forEach((p) =>
     placePathObstacle(coneTemplate, p, { targetH: 0.78, yawOffset: 0, kind: "cone" })
   );
+}
+
+/** Fit concrete_obstacle.glb upright and grounded for path placement. */
+function prepareConcreteTemplate(gltfScene, targetH = 0.85) {
+  const wrapper = new THREE.Group();
+  wrapper.add(gltfScene);
+  wrapper.updateMatrixWorld(true);
+  let box = new THREE.Box3().setFromObject(wrapper);
+  box.getSize(_boxSize);
+  // Tip up only when Z is clearly the tall axis (near-cubes must stay upright)
+  if (_boxSize.z > _boxSize.y * 1.2 && _boxSize.z > _boxSize.x * 0.9) {
+    gltfScene.rotation.x = -Math.PI / 2;
+    wrapper.updateMatrixWorld(true);
+    box.setFromObject(wrapper);
+    box.getSize(_boxSize);
+  }
+  const h = Math.max(_boxSize.y, 1e-3);
+  wrapper.scale.setScalar(targetH / h);
+  wrapper.updateMatrixWorld(true);
+  box.setFromObject(wrapper);
+  box.getCenter(_boxCenter);
+  gltfScene.position.x -= _boxCenter.x;
+  gltfScene.position.z -= _boxCenter.z;
+  wrapper.updateMatrixWorld(true);
+  box.setFromObject(wrapper);
+  gltfScene.position.y -= box.min.y;
+  wrapper.updateMatrixWorld(true);
+  wrapper.traverse((o) => {
+    if (!o.isMesh || !o.material) return;
+    o.castShadow = true;
+    o.receiveShadow = true;
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    mats.forEach((m) => {
+      if (!m) return;
+      if (m.map) m.map.colorSpace = THREE.SRGBColorSpace;
+      m.side = THREE.DoubleSide;
+    });
+  });
+  return wrapper;
+}
+
+function spawnConcreteObstacles() {
+  if (!concreteTemplate || !pathSamples.length) return;
+  const placements = [
+    { lane: 1, sFrac: 0.40 },
+    { lane: -1, sFrac: 0.58 },
+  ];
+  placements.forEach((p) =>
+    placePathObstacle(concreteTemplate, p, { targetH: 0.85, yawOffset: 0, kind: "concrete" })
+  );
+  console.info("[concrete] obstacle ×2 on path");
 }
 
 /**
@@ -1670,6 +1786,17 @@ async function loadAssets() {
     console.warn("obstacle_conus_fit.glb", err);
   }
 
+  setLoad(0.92, "Placing concrete obstacles…");
+  try {
+    const concreteGltf = await new Promise((resolve, reject) => {
+      loader.load("./assets/concrete_obstacle.glb", resolve, undefined, reject);
+    });
+    concreteTemplate = prepareConcreteTemplate(concreteGltf.scene, 0.85);
+    spawnConcreteObstacles();
+  } catch (err) {
+    console.warn("concrete_obstacle.glb", err);
+  }
+
   setLoad(0.94, "Placing street lights…");
   try {
     const lampGltf = await new Promise((resolve, reject) => {
@@ -1754,7 +1881,7 @@ function senseAhead() {
     if (o.kind === "ego") continue;
     const ds = (o.s ?? 0) - state.s - CAR_HALF_LEN;
     if (ds < -0.4) continue; // already passed
-    if (Math.abs(agentLat(o) - state.x) > LANE_CLEAR_LAT) continue;
+    if (Math.abs(liveLat(o) - state.x) > LANE_CLEAR_LAT) continue;
     let range = Math.max(0, ds);
     if (o.kind === "npc") {
       const closing = Math.max(state.speed, 0.2) + NPC_SPEED;
@@ -1843,7 +1970,16 @@ function planTarget(dt) {
   // Finish an in-progress lane change without re-planning away from it
   if (state.laneChange) {
     setMode("amber");
-    state.targetSpeed = AVOID_SPEED * state.speedScale;
+    // While still sharing an oncoming car's line: slide laterally only (no nose-through)
+    let shareOncoming = false;
+    for (let i = 0; i < npcCars.length; i++) {
+      const n = npcCars[i];
+      if (Math.abs(n.lat - state.x) <= LANE_CLEAR_LAT && n.s > state.s - 1) {
+        shareOncoming = true;
+        break;
+      }
+    }
+    state.targetSpeed = shareOncoming ? 0 : AVOID_SPEED * state.speedScale;
     return;
   }
 
@@ -1860,6 +1996,7 @@ function planTarget(dt) {
 
   const tryEscape = (lookAhead) => {
     const other = -state.lane;
+    // Escape lane: ignore the oncoming car still sitting in *our* lane (it holds / yields)
     if (!laneIsClear(other, state.s - 0.5, lookAhead)) return false;
     beginLaneChange(other, other * laneW);
     setMode("amber");
@@ -1867,20 +2004,27 @@ function planTarget(dt) {
     return true;
   };
 
-  if (range <= emergAt) {
-    const look = state.s + Math.max(WARN_M, warnAt) + 2;
-    // Same-lane oncoming: autonomous car must change path; only stop if escape is blocked
+  if (vehicle && range <= warnAt) {
+    // 1) both effectively stop on the shared line  2) ego changes lane  3) NPC resumes later
+    const look = state.s + Math.max(warnAt + 2, state.speed * LANE_CHANGE_S + 2.5);
     if (tryEscape(look)) return;
     setMode("red");
     state.targetSpeed = 0;
-    if (!vehicle && range <= emergAt * 0.55) state.brakeHold = 0.55;
+    return;
+  }
+
+  if (range <= emergAt) {
+    const look = state.s + Math.max(WARN_M, warnAt) + 2;
+    if (tryEscape(look)) return;
+    setMode("red");
+    state.targetSpeed = 0;
+    if (range <= emergAt * 0.55) state.brakeHold = 0.55;
     return;
   }
 
   if (range <= warnAt) {
     const look = state.s + Math.max(warnAt + 2, state.speed * LANE_CHANGE_S + 2.5);
     if (tryEscape(look)) return;
-    // Escape lane blocked (barrier/cone) — crawl; do not freeze solely for a same-lane car
     setMode("amber");
     state.targetSpeed = CRAWL * state.speedScale;
     return;
@@ -1920,6 +2064,7 @@ function resetSim() {
   npcCars.forEach((npc, i) => {
     npc.s = THREE.MathUtils.clamp(pathLength * (fracs[i] ?? 0.5), 20, pathLength - 20);
     npc.laneChange = null;
+    npc.yieldForEgo = false;
     const laneW = Math.min(LANE_OFFSET, roadHalfWidth * 0.28);
     npc.lane = i === 0 ? -1 : 1;
     npc.lat = npc.lane * laneW;
@@ -2179,14 +2324,17 @@ function frame(now) {
   if (state.ready && state.playing) {
     updateNpcCars(dt);
     planTarget(dt);
+    enforceNoPassThrough();
 
     // Faster catch-up so the Speed slider is obvious (brake still snaps down quicker)
     const accel = state.targetSpeed < state.speed ? 4.2 : 3.2;
     state.speed = lerp(state.speed, state.targetSpeed, Math.min(1, accel * dt));
     if (Math.abs(state.speed) < 0.01 && state.targetSpeed === 0) state.speed = 0;
+    enforceNoPassThrough();
 
     // Advance along curved tunnel centerline (arc length)
     state.s += state.speed * dt;
+    enforceNoPassThrough();
     const path = pathAtS(state.s, _pathA);
     const latMax = Math.min(path.halfW * 0.34, LANE_OFFSET * 1.2);
 
