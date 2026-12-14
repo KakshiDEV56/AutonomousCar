@@ -10,17 +10,19 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
 /** Demo distances (m). Hardware targets remain 30 cm / 12 cm in the legend. */
-const WARN_M = 5.5;
-const EMERGENCY_M = 1.6;
+const WARN_M = 3.4;
+const EMERGENCY_M = 1.2;
 /** Lateral offset from curved tunnel centerline (interior ~7–8 m wide). */
-const LANE_OFFSET = 1.25;
+const LANE_OFFSET = 1.05;
 const CRUISE = 1.25;
 const AVOID_SPEED = 0.85;
 const CRAWL = 0.22;
-/** Seconds for a full lane change (ease-in-out along the curve). */
-const LANE_CHANGE_S = 3.0;
+/** Seconds for a full lane change — kept short so the drift is not huge. */
+const LANE_CHANGE_S = 1.85;
 /** Half-width (m) — obstacles closer than this count as blocking this lane. */
-const LANE_CLEAR_LAT = 0.95;
+const LANE_CLEAR_LAT = 0.9;
+/** Oncoming NPC cruise (m/s) along −s. */
+const NPC_SPEED = 1.15;
 
 /** Each part speaks for itself when selected. */
 const PARTS = [
@@ -182,8 +184,12 @@ const ledMeshes = {};
 const bodyMats = [];
 /** Wheel meshes spun around the car's lateral axle each frame. */
 const wheelMeshes = [];
+/** Oncoming traffic: { root, wheels, s, lane, lat, speed, obstacle }. */
+const npcCars = [];
 const _wheelAxle = new THREE.Vector3();
 const _wheelQuat = new THREE.Quaternion();
+const _npcQuat = new THREE.Quaternion();
+const _npcAxle = new THREE.Vector3();
 const _camLook = new THREE.Vector3();
 const _boxSize = new THREE.Vector3();
 const _boxCenter = new THREE.Vector3();
@@ -263,7 +269,18 @@ function groundObject(obj) {
   obj.updateMatrixWorld(true);
 }
 
-function fitAndOrientCar(sceneIn) {
+/**
+ * Orient + scale car.glb. Ego uses ghostable bodyMats; NPCs get opaque paint.
+ * @param {object} opts
+ * @param {"ego"|"npc"} [opts.role]
+ * @param {number} [opts.bodyColor] hex body paint for NPCs
+ * @param {THREE.Mesh[]} [opts.wheelsOut] collect wheel meshes
+ */
+function fitAndOrientCar(sceneIn, opts = {}) {
+  const role = opts.role || "ego";
+  const bodyColor = opts.bodyColor ?? 0xffffff;
+  const wheelsOut = opts.wheelsOut || (role === "ego" ? wheelMeshes : []);
+
   const wrapper = new THREE.Group();
   wrapper.add(sceneIn);
 
@@ -285,7 +302,8 @@ function fitAndOrientCar(sceneIn) {
   wrapper.scale.setScalar(1.95 / Math.max(size.x, size.z));
   groundObject(wrapper);
 
-  wheelMeshes.length = 0;
+  if (role === "ego") wheelMeshes.length = 0;
+
   wrapper.traverse((o) => {
     const name = (o.name || "").toLowerCase();
     // grade3/grade2/Cube.001 are broken grille leftovers — tall vertical stick on the nose
@@ -296,12 +314,14 @@ function fitAndOrientCar(sceneIn) {
     if (!o.isMesh || !o.material) return;
     o.castShadow = true;
     o.receiveShadow = true;
-    const mats = Array.isArray(o.material) ? o.material : [o.material];
     const isWheel = /roda|wheel|tire|tyre|rim/.test(name);
-    mats.forEach((m) => {
-      if (!m) return;
+    const isGlass = /glass|window|wind|vidro|para|screen|lens/.test(name);
+    const isMirror = /retro|mirror|espec/.test(name);
+    const srcMats = Array.isArray(o.material) ? o.material : [o.material];
+    const outMats = srcMats.map((orig) => {
+      if (!orig) return orig;
+      const m = role === "npc" ? orig.clone() : orig;
       if (isWheel) {
-        // Solid black tires — never ghosted
         m.transparent = false;
         m.opacity = 1;
         m.depthWrite = true;
@@ -311,6 +331,23 @@ function fitAndOrientCar(sceneIn) {
         m.emissive = new THREE.Color(0x000000);
         if (m.map) m.map = null;
         m.needsUpdate = true;
+      } else if (role === "npc") {
+        m.transparent = false;
+        m.opacity = 1;
+        m.depthWrite = true;
+        if (isGlass || isMirror) {
+          m.color = new THREE.Color(0x050505);
+          m.roughness = isGlass ? 0.15 : 0.35;
+          m.metalness = isGlass ? 0.1 : 0.55;
+          m.emissive = new THREE.Color(0x000000);
+          if (m.map) m.map = null;
+        } else {
+          m.color = new THREE.Color(bodyColor);
+          m.roughness = 0.45;
+          m.metalness = 0.15;
+          if (m.map) m.map = null;
+        }
+        m.needsUpdate = true;
       } else {
         bodyMats.push(m);
         m.transparent = true;
@@ -318,12 +355,14 @@ function fitAndOrientCar(sceneIn) {
         m.opacity = state.ghost ? GHOST_OPACITY : 1;
       }
       if (m.map) m.map.colorSpace = THREE.SRGBColorSpace;
+      return m;
     });
-    if (isWheel) wheelMeshes.push(o);
+    o.material = Array.isArray(o.material) ? outMats : outMats[0];
+    if (isWheel) wheelsOut.push(o);
   });
 
   // Measure tire radius from the first wheel bbox (after scale/ground)
-  if (wheelMeshes.length) {
+  if (role === "ego" && wheelMeshes.length) {
     const wb = new THREE.Box3().setFromObject(wheelMeshes[0]);
     const ws = new THREE.Vector3();
     wb.getSize(ws);
@@ -332,6 +371,89 @@ function fitAndOrientCar(sceneIn) {
   }
 
   return wrapper;
+}
+
+/**
+ * Two oncoming cars (white + red) traveling −s on opposite heading.
+ * Registered as dynamic obstacles so lane-change waits for a clear gap.
+ */
+function spawnNpcCars(carGltfScene) {
+  while (npcCars.length) {
+    const old = npcCars.pop();
+    scene.remove(old.root);
+  }
+
+  const specs = [
+    { bodyColor: 0xf2f2f2, lane: -1, sFrac: 0.42, speed: NPC_SPEED },
+    { bodyColor: 0xc62828, lane: 1, sFrac: 0.68, speed: NPC_SPEED * 0.95 },
+  ];
+
+  specs.forEach((spec) => {
+    const wheels = [];
+    const root = new THREE.Group();
+    const mesh = fitAndOrientCar(carGltfScene.clone(true), {
+      role: "npc",
+      bodyColor: spec.bodyColor,
+      wheelsOut: wheels,
+    });
+    root.add(mesh);
+    scene.add(root);
+
+    const laneW = Math.min(LANE_OFFSET, roadHalfWidth * 0.28);
+    const lat = spec.lane * laneW;
+    const s0 = THREE.MathUtils.clamp(pathLength * spec.sFrac, 20, pathLength - 20);
+    const obstacle = {
+      s: s0,
+      lat,
+      lane: spec.lane,
+      kind: "npc",
+      x: 0,
+      z: 0,
+    };
+    obstacles.push(obstacle);
+    npcCars.push({
+      root,
+      wheels,
+      s: s0,
+      lane: spec.lane,
+      lat,
+      speed: spec.speed,
+      obstacle,
+    });
+  });
+
+  updateNpcCars(0);
+  console.info("[npc] oncoming ×2 (white + red), opposite direction");
+}
+
+function updateNpcCars(dt) {
+  if (!npcCars.length || !pathSamples.length) return;
+  const scale = state.speedScale || 1;
+  for (let i = 0; i < npcCars.length; i++) {
+    const npc = npcCars[i];
+    if (dt > 0 && state.playing && !state.inspecting) {
+      npc.s -= npc.speed * scale * dt;
+      if (npc.s < 8) npc.s = pathLength - 10;
+    }
+    const pose = poseOnPath(npc.s, npc.lat, _poseB);
+    npc.root.position.set(pose.x, pose.y, pose.z);
+    // Face opposite travel (+π) so they come toward the ego car
+    npc.root.rotation.y = pose.yaw + Math.PI;
+    npc.obstacle.s = npc.s;
+    npc.obstacle.lat = npc.lat;
+    npc.obstacle.lane = npc.lane;
+    npc.obstacle.x = pose.x;
+    npc.obstacle.z = pose.z;
+
+    if (dt > 0 && state.playing && !state.inspecting) {
+      npc.root.getWorldQuaternion(_npcQuat);
+      _npcAxle.set(1, 0, 0).applyQuaternion(_npcQuat);
+      const spin = (npc.speed * scale / Math.max(wheelRadius, 0.05)) * dt;
+      for (let w = 0; w < npc.wheels.length; w++) {
+        npc.wheels[w].rotateOnWorldAxis(_npcAxle, spin);
+      }
+    }
+  }
 }
 
 function collectRoadVerts(root) {
@@ -1136,8 +1258,11 @@ async function loadAssets() {
     );
   });
 
-  carLoaded = fitAndOrientCar(carGltf.scene);
+  carLoaded = fitAndOrientCar(carGltf.scene, { role: "ego" });
   carRoot.add(carLoaded);
+
+  setLoad(0.48, "Spawning oncoming traffic…");
+  spawnNpcCars(carGltf.scene);
 
   setLoad(0.55, "Mounting cabin hardware (ESP32 / HC-SR04)…");
   const carBox = new THREE.Box3().setFromObject(carLoaded);
@@ -1238,7 +1363,7 @@ async function loadAssets() {
   userOrbiting = false;
   setForwardCamera(start);
 
-  setLoad(1, "Ready — car & barriers inside tunnel");
+  setLoad(1, "Ready — ego + oncoming traffic in tunnel");
   document.getElementById("loader").classList.add("hidden");
   state.ready = true;
   applyGhost(true);
@@ -1293,11 +1418,22 @@ function senseRange() {
 }
 
 function laneIsClear(laneId, sFrom, sTo) {
-  const laneLat = laneId * Math.min(LANE_OFFSET, pathAtS(state.s).halfW * 0.28);
+  const laneLat = laneId * Math.min(LANE_OFFSET, pathAtS(state.s, _pathA).halfW * 0.28);
   for (const o of obstacles) {
     const obsLat = o.lat ?? (o.lane ?? 0) * Math.min(LANE_OFFSET, roadHalfWidth * 0.28);
     if (Math.abs(obsLat - laneLat) > LANE_CLEAR_LAT * 0.85) continue;
     const os = o.s ?? 0;
+    if (o.kind === "npc") {
+      // Oncoming: block if we would meet them during the short lane change
+      const ds = os - state.s;
+      if (ds < -1.5) continue; // already passed
+      const npcSpeed = NPC_SPEED;
+      const closing = Math.max(state.speed, 0.2) + npcSpeed;
+      const meetIn = ds / closing;
+      if (meetIn >= 0 && meetIn < LANE_CHANGE_S + 0.6) return false;
+      if (os >= sFrom - 0.5 && os <= sTo + 4) return false;
+      continue;
+    }
     if (os >= sFrom - 0.5 && os <= sTo) return false;
   }
   return true;
@@ -1361,9 +1497,9 @@ function planTarget(dt) {
   }
 
   if (range <= EMERGENCY_M) {
-    // Last chance: change path if the other lane is clear ahead
+    // Last chance: change path if the other lane is clear of barriers + oncoming
     const other = -state.lane;
-    if (laneIsClear(other, state.s, state.s + WARN_M + 4)) {
+    if (laneIsClear(other, state.s, state.s + WARN_M + 2)) {
       beginLaneChange(other, other * laneW);
       setMode("amber");
       state.targetSpeed = CRAWL * state.speedScale;
@@ -1378,12 +1514,13 @@ function planTarget(dt) {
   if (range <= WARN_M) {
     setMode("amber");
     const other = -state.lane;
-    // Look far enough that the lane change finishes before the barrier
-    const look = state.s + Math.max(WARN_M + 3, state.speed * LANE_CHANGE_S + 2);
+    // Short look-ahead — lane change itself is brief
+    const look = state.s + Math.max(WARN_M + 1.5, state.speed * LANE_CHANGE_S + 1.2);
     if (laneIsClear(other, state.s - 0.5, look)) {
       beginLaneChange(other, other * laneW);
       state.targetSpeed = AVOID_SPEED * state.speedScale;
     } else {
+      // Hold / crawl until oncoming clears the gap
       state.targetSpeed = CRAWL * state.speedScale;
     }
     return;
@@ -1414,6 +1551,12 @@ function resetSim() {
   document.getElementById("btnStopInspect").textContent = "Stop & inspect";
   carRoot.position.set(pose.x, pose.y, pose.z);
   carRoot.rotation.y = state.yaw;
+  // Respawn oncoming cars ahead on the path
+  const fracs = [0.42, 0.68];
+  npcCars.forEach((npc, i) => {
+    npc.s = THREE.MathUtils.clamp(pathLength * (fracs[i] ?? 0.5), 20, pathLength - 20);
+  });
+  updateNpcCars(0);
   setForwardCamera(pose);
 }
 
@@ -1599,6 +1742,7 @@ function frame(now) {
   last = now;
 
   if (state.ready && state.playing) {
+    updateNpcCars(dt);
     planTarget(dt);
 
     const accel = state.targetSpeed < state.speed ? 2.8 : 1.4;

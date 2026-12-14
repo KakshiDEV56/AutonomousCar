@@ -74,10 +74,11 @@ Open **http://127.0.0.1:8765/** and hard-refresh after edits.
 | Concrete barriers | Avoidance obstacles (lane-blocked) | 7 alternating lanes |
 | Traffic cones | Avoidance obstacles | 3 |
 | Street lamps | Decorative posts, both sides of tunnel | **4 per side (8 total)** at sFrac 0.2 / 0.4 / 0.6 / 0.8 |
+| Oncoming NPCs | Opposite-direction traffic (reuse `car.glb`) | **2** — opaque white (black glass/tires) + opaque red (black mirrors/tires); lane-change waits for a clear gap |
 | Cabin hardware | Photo boards + BOM explanations | ESP32, Nano, TB6612, HC-SR04×2, motors, LEDs, 18650, LM2596 |
 | Ceiling fixtures | Warm PointLights + emissive bulbs | Capped for performance |
 
-Street lamps sit near the tunnel walls (outside travel lanes) and are **not** registered as avoidance obstacles.
+Street lamps sit near the tunnel walls (outside travel lanes) and are **not** registered as avoidance obstacles. Oncoming cars **are** dynamic obstacles so path-change only commits when the target lane is clear.
 
 ---
 
