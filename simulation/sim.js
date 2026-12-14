@@ -275,8 +275,9 @@ function nameInAncestry(obj, re) {
 }
 
 /**
- * car.glb: nodes are roda.*/Retrovisor/carr, but mesh names are Plane.*/Cube.*
+ * car.glb: nodes are roda.* / Retrovisor / carr, but mesh names are Plane.* / Cube.*
  * and glass is material "VD" on the body. Classify by ancestry + material name.
+ * (Keep spaces around dots+slash so this block comment is not closed early.)
  */
 function classifyCarPart(o) {
   if (nameInAncestry(o, /roda|wheel|tire|tyre|rim/)) return "wheel";
