@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Autonomous SUV — Living Model | NIT Jalandhar</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "./vendor/three.module.js",
+      "three/addons/": "./vendor/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div>
+        <h1>Autonomous Vehicle with Obstacle Detection</h1>
+        <p class="sub">ECE · NIT Jalandhar · Anitesh Kumar &amp; Chetan Gururani</p>
+      </div>
+      <div class="mode-pill" id="modePill">LANE FOLLOW</div>
+    </header>
+
+    <div class="layout">
+      <div class="stage">
+        <canvas id="viewport"></canvas>
+        <div id="hwOverlay" class="hw-overlay hidden" aria-live="polite">
+          <button type="button" class="hw-close" id="hwClose" title="Close">×</button>
+          <div class="hw-media" id="hwMedia"></div>
+          <h3 id="hwTitle">Module</h3>
+          <p class="hw-role" id="hwRole"></p>
+          <p class="hw-about" id="hwAbout"></p>
+        </div>
+        <div id="loader" class="loader">
+          <div class="loader-card">
+            <p>Loading tunnel road + SUV…</p>
+            <div class="bar"><span id="loadBar"></span></div>
+            <p class="hint" id="loadHint">GLB assets · tunnel_road · car · barriers</p>
+          </div>
+        </div>
+      </div>
+
+      <aside class="panel">
+        <section>
+          <h2>Demo controls</h2>
+          <div class="btn-row">
+            <button id="btnPlay" type="button">Pause</button>
+            <button id="btnStopInspect" type="button" class="ghost">Stop &amp; inspect</button>
+            <button id="btnReset" type="button" class="ghost">Reset</button>
+          </div>
+          <label class="slider">
+            Speed
+            <input id="speed" type="range" min="0.4" max="1.6" step="0.05" value="1" />
+          </label>
+          <label class="check">
+            <input id="ghostBody" type="checkbox" checked />
+            Ghost body — show devices inside the cabin
+          </label>
+          <p class="hint">Hover or click a cabin module for a teacher-ready card with photo / 3D. Stop &amp; inspect freezes the demo.</p>
+        </section>
+
+        <section>
+          <h2>Live safety loop</h2>
+          <dl class="stats">
+            <div><dt>Range (min)</dt><dd id="statRange">—</dd></div>
+            <div><dt>Lane error</dt><dd id="statError">—</dd></div>
+            <div><dt>Steering <span class="mono">u</span></dt><dd id="statSteer">—</dd></div>
+            <div><dt>State</dt><dd id="statState">green</dd></div>
+          </dl>
+          <ul class="legend">
+            <li><span class="dot green"></span> Clear · follow lane (PID)</li>
+            <li><span class="dot amber"></span> Warn · gradual path change</li>
+            <li><span class="dot red"></span> Short brake · smooth stop</li>
+            <li>Hardware targets: warn 30&nbsp;cm · emergency 12&nbsp;cm</li>
+          </ul>
+        </section>
+
+        <section>
+          <h2>Hardware on this SUV</h2>
+          <div class="part-card" id="partCard">
+            <h3 id="partTitle">Cabin hardware</h3>
+            <p class="part-role" id="partRole">Click a part — it will introduce itself</p>
+            <p class="part-about" id="partAbout">Ghost the body to see the tray. Each module below speaks in its own voice: what it is, where it sits, and what job it does on this autonomous car.</p>
+            <div id="sketchfabEmbed" class="sketchfab-embed-wrapper hidden"></div>
+          </div>
+          <ul class="bom" id="bomList"></ul>
+        </section>
+
+        <section class="foot">
+          <p>Car &amp; barriers run inside <code>tunnel_road_fit.glb</code> · mesh from <code>car_model/</code> · barriers <code>road_obstacles.glb</code>. Stack: ESP32-CAM → laptop PID → Nano safety → TB6612FNG.</p>
+        </section>
+      </aside>
+    </div>
+  </div>
+  <script type="module" src="sim.js"></script>
+</body>
+</html>

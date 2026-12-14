@@ -1,0 +1,1594 @@
+/**
+ * Living SUV — car.glb inside tunnel_road_fit.glb, barriers + cones on the tunnel road.
+ * Safety loop: warn / path-change, short brake. Smooth velocity + steer.
+ *
+ * Performance follows minor/3d-js-skills: setAnimationLoop, capped lights,
+ * no per-frame allocations, freeze static matrices, selective shadows.
+ */
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+
+/** Demo distances (m). Hardware targets remain 30 cm / 12 cm in the legend. */
+const WARN_M = 5.5;
+const EMERGENCY_M = 1.6;
+/** Lateral offset from curved tunnel centerline (interior ~7–8 m wide). */
+const LANE_OFFSET = 1.25;
+const CRUISE = 1.25;
+const AVOID_SPEED = 0.85;
+const CRAWL = 0.22;
+/** Seconds for a full lane change (ease-in-out along the curve). */
+const LANE_CHANGE_S = 3.0;
+/** Half-width (m) — obstacles closer than this count as blocking this lane. */
+const LANE_CLEAR_LAT = 0.95;
+
+/** Each part speaks for itself when selected. */
+const PARTS = [
+  {
+    id: "esp32",
+    name: "ESP32-CAM (OV2640)",
+    role: "Forward vision · JPEG over UDP",
+    color: 0x0f7b6c,
+    image: "./assets/hardware/esp32-cam.jpg",
+    about:
+      "I am the ESP32-CAM with an OV2640 colour sensor. I capture the road ahead, JPEG-encode frames, and stream them over Wi-Fi/UDP to the laptop for lane detection. My camera bus uses most of the ESP32 pins, so I never drive the motors — I only forward the laptop’s steering number over UART to the Arduino Nano. My onboard white LED is just a lab illuminator.",
+  },
+  {
+    id: "nano",
+    name: "Arduino Nano",
+    role: "Safety override · PWM · brake",
+    color: 0x2383e2,
+    image: "./assets/hardware/nano.jpg",
+    about:
+      "I am the Arduino Nano (ATmega328P @ 16 MHz, 5 V). I am the only board allowed to write motor PWM. Every cycle I read the two HC-SR04 ranges first; Wi-Fi steering from the ESP32 is used only if the range law allows it. If range hits the emergency band or UART goes quiet, I short-brake through the TB6612 and light the red LED. Ultrasound always beats the network.",
+  },
+  {
+    id: "usL",
+    name: "HC-SR04 (left)",
+    role: "Front bumper · left 40 kHz beam",
+    color: 0xcb912f,
+    image: "./assets/hardware/hcsr04.jpg",
+    about:
+      "I am the left HC-SR04 ultrasonic ranger on the front bumper. When the Nano holds my trigger high for 10 µs I fire a 40 kHz burst; my echo pin stays high for the round-trip time t. Range is d = v·t/2 (v ≈ 343 m/s at 20 °C). I am fired in sequence with my right twin so our echoes do not mix. Together we decide warn (≤30 cm hardware) vs short-brake (≤12 cm).",
+  },
+  {
+    id: "usR",
+    name: "HC-SR04 (right)",
+    role: "Front bumper · right 40 kHz beam",
+    color: 0xcb912f,
+    image: "./assets/hardware/hcsr04.jpg",
+    about:
+      "I am the right HC-SR04 ultrasonic ranger. Same 40 kHz time-of-flight as the left module. The Nano compares both beams, keeps the nearer range, and knows which side is blocked so it can steer away during path-change — or short-brake if either beam says we are inside the emergency distance.",
+  },
+  {
+    id: "driver",
+    name: "TB6612FNG",
+    role: "Dual MOSFET H-bridge",
+    color: 0xe03e3e,
+    image: "./assets/hardware/tb6612.jpg",
+    about:
+      "I am the TB6612FNG dual MOSFET H-bridge. The Nano drives AIN1/AIN2/PWMA and BIN1/BIN2/PWMB; STBY must stay high or my outputs go high-Z. VM is the 7.4 V motor pack; VCC is the 5 V logic rail. For a short brake I keep PWM high and tie both direction pins of a channel together so the wheel stops electrically instead of coasting.",
+    sketchfab: {
+      title: "TB6612FNG Motor Driver",
+      uid: "90115d30aef34a5d80f78bb54b2945f0",
+      author: "Anson Au",
+      authorUrl: "https://sketchfab.com/ansonau",
+    },
+  },
+  {
+    id: "motorL",
+    name: "Geared DC motor L",
+    role: "Left rear drivetrain",
+    color: 0x787774,
+    about:
+      "I am the left geared brushed DC motor (≈6 V class, plastic gearbox). Direction comes from the TB6612 input pair; speed is PWM duty. Differential drive: speed up or slow relative to my right twin and the car yaws. I run from the 2S 18650 pack through the H-bridge, not from the camera board.",
+  },
+  {
+    id: "motorR",
+    name: "Geared DC motor R",
+    role: "Right rear drivetrain",
+    color: 0x787774,
+    about:
+      "I am the right geared brushed DC motor — mirror of the left drivetrain. With my twin I make the car roll, turn, and execute the Nano’s short-brake when both channels clamp. Gearbox reduces RPM so a small lab chassis can crawl and stop without wheelspin.",
+  },
+  {
+    id: "leds",
+    name: "Status LEDs",
+    role: "Green / amber / red mode",
+    color: 0x37352f,
+    about:
+      "We are the three 5 mm status LEDs (≈330 Ω series). Green = lane follow, amber = path-change, red = short-brake. The Nano drives us from the safety state table so anyone watching the demo can see which rule won. The ESP32’s white LED is separate — that one only lights the scene for the camera.",
+  },
+  {
+    id: "batt",
+    name: "18650 pack (2S)",
+    role: "7.4 V motor rail",
+    color: 0x787774,
+    about:
+      "I am the 2S 18650 Li-ion pack — nominal 7.4 V for the motor rail (VM on the TB6612). Ground is shared with the Nano, camera 5 V rail, and ultrasonics. A bulk capacitor across VM soaks motor inrush so the radio does not brown out when the wheels start.",
+  },
+  {
+    id: "buck",
+    name: "LM2596 buck",
+    role: "5.0 V logic rail",
+    color: 0x6940a5,
+    about:
+      "I am the LM2596 buck module. I take the 7.4 V pack and trim to a verified 5.0 V logic rail for the Nano, ESP32-CAM 5 V pin, and both HC-SR04 boards. Set me with a meter before anything logic-side is plugged in — an over-voltage trim will kill the 5 V parts.",
+  },
+];
+
+const GHOST_OPACITY = 0.62;
+
+const canvas = document.getElementById("viewport");
+const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || "");
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: !isMobile, powerPreference: "high-performance" });
+renderer.setPixelRatio(Math.min(devicePixelRatio || 1, isMobile ? 1.5 : 2));
+renderer.setClearColor(0x141618, 1);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.2;
+
+const scene = new THREE.Scene();
+// Soft tunnel haze — keep far enough that fixtures stay readable
+scene.fog = new THREE.Fog(0x141618, 48, 130);
+
+const camera = new THREE.PerspectiveCamera(50, 1, 0.05, 220);
+camera.position.set(4.5, 2.4, 11);
+
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.enablePan = true;
+controls.screenSpacePanning = true;
+controls.maxPolarAngle = Math.PI * 0.495;
+controls.minDistance = 1.2;
+controls.maxDistance = 55;
+controls.target.set(0, 1.0, 0);
+
+// Soft skylight + warm ambient fill (tunnel is mostly point-lit)
+scene.add(new THREE.HemisphereLight(0xc5d0de, 0x1a1814, 0.32));
+const sun = new THREE.DirectionalLight(0xffe8d0, 0.22);
+sun.position.set(4, 18, 2);
+sun.castShadow = !isMobile;
+sun.shadow.mapSize.set(isMobile ? 1024 : 1536, isMobile ? 1024 : 1536);
+sun.shadow.camera.near = 1;
+sun.shadow.camera.far = 70;
+sun.shadow.camera.left = -28;
+sun.shadow.camera.right = 28;
+sun.shadow.camera.top = 28;
+sun.shadow.camera.bottom = -28;
+scene.add(sun);
+scene.add(new THREE.AmbientLight(0xfff0e4, 0.48));
+
+const carRoot = new THREE.Group();
+scene.add(carRoot);
+const hardwareRoot = new THREE.Group();
+carRoot.add(hardwareRoot);
+
+/** Car headlights — follow the SUV so the road ahead stays lit. */
+const headLight = new THREE.SpotLight(0xfff1d6, 3.2, 32, Math.PI / 5.5, 0.4, 1.15);
+headLight.position.set(0, 0.55, -0.85);
+headLight.castShadow = false;
+const headTarget = new THREE.Object3D();
+headTarget.position.set(0, 0.15, -14);
+carRoot.add(headLight);
+carRoot.add(headTarget);
+headLight.target = headTarget;
+
+const partMeshes = {};
+const ledMeshes = {};
+const bodyMats = [];
+/** Wheel meshes spun around the car's lateral axle each frame. */
+const wheelMeshes = [];
+const _wheelAxle = new THREE.Vector3();
+const _wheelQuat = new THREE.Quaternion();
+const _camLook = new THREE.Vector3();
+const _boxSize = new THREE.Vector3();
+const _boxCenter = new THREE.Vector3();
+/** Reused path / pose results — never allocate these in the frame loop. */
+const _pathA = { s: 0, z: 0, x: 0, yaw: 0, halfW: 3, tx: 0, tz: -1 };
+const _pathB = { s: 0, z: 0, x: 0, yaw: 0, halfW: 3, tx: 0, tz: -1 };
+const _poseA = { x: 0, z: 0, y: 0, yaw: 0, halfW: 3, tx: 0, tz: -1, pathX: 0, pathZ: 0 };
+const _poseB = { x: 0, z: 0, y: 0, yaw: 0, halfW: 3, tx: 0, tz: -1, pathX: 0, pathZ: 0 };
+let wheelRadius = 0.28;
+
+const elStatRange = document.getElementById("statRange");
+const elStatError = document.getElementById("statError");
+const elStatSteer = document.getElementById("statSteer");
+const elStatState = document.getElementById("statState");
+
+/** Freeze static hierarchies (3d-js-skills: render-update-matrix-manual). */
+function freezeStatic(root) {
+  root.updateMatrixWorld(true);
+  root.traverse((o) => {
+    o.matrixAutoUpdate = false;
+    o.updateMatrix();
+  });
+}
+let carLoaded = null;
+let overlayPinned = false;
+let hoverPartId = null;
+let barrierTemplate = null;
+/** Sketchfab Obstacle conus (AAAndrey) — fitted upright ~0.78 m. */
+let coneTemplate = null;
+let roadSurfaceY = 0;
+let roadHalfWidth = 3.2;
+let trackZMin = -40;
+let trackZMax = 40;
+let pathLength = 0;
+/** Arc-length path samples: { s, z, x, yaw, halfW, tx, tz }. */
+let pathSamples = [];
+let pathLine = null;
+const obstacles = [];
+
+const state = {
+  playing: true,
+  inspecting: false,
+  speedScale: 1,
+  /** Distance along tunnel centerline (m). Increases while driving. */
+  s: 0,
+  z: 18,
+  lane: 1,
+  /** Lateral offset from centerline (m), + = right of travel. */
+  x: LANE_OFFSET,
+  targetX: LANE_OFFSET,
+  yaw: 0,
+  speed: 0,
+  targetSpeed: CRUISE,
+  mode: "green",
+  range: 9,
+  errorPx: 0,
+  steer: 0,
+  selected: null,
+  brakeHold: 0,
+  ghost: true,
+  ready: false,
+  /** Active lane-change: { from, to, t, duration, laneTo } or null */
+  laneChange: null,
+};
+
+function setLoad(p, hint) {
+  document.getElementById("loadBar").style.width = `${Math.round(p * 100)}%`;
+  if (hint) document.getElementById("loadHint").textContent = hint;
+}
+
+function groundObject(obj) {
+  obj.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(obj);
+  obj.position.y -= box.min.y;
+  obj.updateMatrixWorld(true);
+}
+
+function fitAndOrientCar(sceneIn) {
+  const wrapper = new THREE.Group();
+  wrapper.add(sceneIn);
+
+  const box = new THREE.Box3().setFromObject(wrapper);
+  const size = new THREE.Vector3();
+  const center = new THREE.Vector3();
+  box.getSize(size);
+  box.getCenter(center);
+  sceneIn.position.sub(center);
+
+  const box2 = new THREE.Box3().setFromObject(wrapper);
+  box2.getSize(size);
+  // Long axis → local Z. Ry(+π/2) maps +X → -Z, which is travel-forward at yaw 0.
+  // Do NOT add π — that was driving the car in reverse.
+  if (size.x >= size.z) wrapper.rotation.y = Math.PI / 2;
+
+  const box3 = new THREE.Box3().setFromObject(wrapper);
+  box3.getSize(size);
+  wrapper.scale.setScalar(1.95 / Math.max(size.x, size.z));
+  groundObject(wrapper);
+
+  wheelMeshes.length = 0;
+  wrapper.traverse((o) => {
+    const name = (o.name || "").toLowerCase();
+    // grade3/grade2/Cube.001 are broken grille leftovers — tall vertical stick on the nose
+    if (/^grade[23]$|^cube\.001$/.test(name)) {
+      o.visible = false;
+      return;
+    }
+    if (!o.isMesh || !o.material) return;
+    o.castShadow = true;
+    o.receiveShadow = true;
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    const isWheel = /roda|wheel|tire|tyre|rim/.test(name);
+    mats.forEach((m) => {
+      if (!m) return;
+      if (isWheel) {
+        // Solid black tires — never ghosted
+        m.transparent = false;
+        m.opacity = 1;
+        m.depthWrite = true;
+        m.color = new THREE.Color(0x050505);
+        m.roughness = 0.92;
+        m.metalness = 0.05;
+        m.emissive = new THREE.Color(0x000000);
+        if (m.map) m.map = null;
+        m.needsUpdate = true;
+      } else {
+        bodyMats.push(m);
+        m.transparent = true;
+        m.depthWrite = true;
+        m.opacity = state.ghost ? GHOST_OPACITY : 1;
+      }
+      if (m.map) m.map.colorSpace = THREE.SRGBColorSpace;
+    });
+    if (isWheel) wheelMeshes.push(o);
+  });
+
+  // Measure tire radius from the first wheel bbox (after scale/ground)
+  if (wheelMeshes.length) {
+    const wb = new THREE.Box3().setFromObject(wheelMeshes[0]);
+    const ws = new THREE.Vector3();
+    wb.getSize(ws);
+    // After orient, wheel thin axis is width; radius ≈ half of the larger of Y/Z
+    wheelRadius = Math.max(0.12, Math.max(ws.y, ws.z) * 0.5);
+  }
+
+  return wrapper;
+}
+
+function collectRoadVerts(root) {
+  root.updateMatrixWorld(true);
+  const verts = [];
+  const tmp = new THREE.Vector3();
+  root.traverse((o) => {
+    if (!o.isMesh || !o.geometry) return;
+    const pos = o.geometry.attributes.position;
+    if (!pos) return;
+    for (let i = 0; i < pos.count; i++) {
+      tmp.fromBufferAttribute(pos, i).applyMatrix4(o.matrixWorld);
+      if (tmp.y > 0.45) continue;
+      verts.push(tmp.x, tmp.z);
+    }
+  });
+  return verts;
+}
+
+/** Sliding-window road center → smoothed polyline → arc-length path (follows real curve). */
+function buildDrivePath(root) {
+  const verts = collectRoadVerts(root);
+  let zMin = Infinity;
+  let zMax = -Infinity;
+  for (let i = 1; i < verts.length; i += 2) {
+    zMin = Math.min(zMin, verts[i]);
+    zMax = Math.max(zMax, verts[i]);
+  }
+
+  const raw = [];
+  const win = 5;
+  for (let z = zMin + 1; z <= zMax - 1; z += 1.0) {
+    let xmin = Infinity;
+    let xmax = -Infinity;
+    let n = 0;
+    for (let i = 0; i < verts.length; i += 2) {
+      const vz = verts[i + 1];
+      if (vz < z - win || vz > z + win) continue;
+      const vx = verts[i];
+      xmin = Math.min(xmin, vx);
+      xmax = Math.max(xmax, vx);
+      n++;
+    }
+    if (n < 6 || xmax - xmin < 3) continue;
+    raw.push({ z, x: (xmin + xmax) * 0.5, halfW: (xmax - xmin) * 0.5 });
+  }
+
+  if (raw.length < 6) {
+    console.warn("[tunnel] sparse road verts — straight fallback");
+    return {
+      samples: [
+        { s: 0, z: zMin + 5, x: 0, yaw: 0, halfW: 3, tx: 0, tz: -1 },
+        { s: Math.max(20, zMax - zMin - 10), z: zMax - 5, x: 0, yaw: 0, halfW: 3, tx: 0, tz: -1 },
+      ],
+      length: Math.max(20, zMax - zMin - 10),
+      halfW: 3,
+      zMin: zMin + 5,
+      zMax: zMax - 5,
+    };
+  }
+
+  // Drive from high Z toward low Z (into the tunnel)
+  const ordered = raw.slice().sort((a, b) => b.z - a.z);
+
+  // Smooth centerline X (and halfW) so the car does not jitter on the curve
+  const smoothed = ordered.map((p) => ({ ...p }));
+  for (let pass = 0; pass < 5; pass++) {
+    const next = smoothed.map((p) => ({ ...p }));
+    for (let i = 1; i < smoothed.length - 1; i++) {
+      next[i].x = (smoothed[i - 1].x + smoothed[i].x * 2 + smoothed[i + 1].x) / 4;
+      next[i].halfW = (smoothed[i - 1].halfW + smoothed[i].halfW * 2 + smoothed[i + 1].halfW) / 4;
+    }
+    for (let i = 1; i < smoothed.length - 1; i++) {
+      smoothed[i].x = next[i].x;
+      smoothed[i].halfW = next[i].halfW;
+    }
+  }
+
+  // Densify with Catmull-Rom between measured points (~0.5 m steps)
+  const dense = [];
+  for (let i = 0; i < smoothed.length - 1; i++) {
+    const p0 = smoothed[Math.max(0, i - 1)];
+    const p1 = smoothed[i];
+    const p2 = smoothed[i + 1];
+    const p3 = smoothed[Math.min(smoothed.length - 1, i + 2)];
+    const segLen = Math.hypot(p2.x - p1.x, p2.z - p1.z);
+    const subdiv = Math.max(3, Math.ceil(segLen / 0.5));
+    for (let k = 0; k < subdiv; k++) {
+      const t = k / subdiv;
+      dense.push({
+        x: catmull(p0.x, p1.x, p2.x, p3.x, t),
+        z: catmull(p0.z, p1.z, p2.z, p3.z, t),
+        halfW: p1.halfW * (1 - t) + p2.halfW * t,
+      });
+    }
+  }
+  const last = smoothed[smoothed.length - 1];
+  dense.push({ x: last.x, z: last.z, halfW: last.halfW });
+
+  const samples = [];
+  let sAcc = 0;
+  for (let i = 0; i < dense.length; i++) {
+    const cur = dense[i];
+    let tx;
+    let tz;
+    if (i === 0) {
+      tx = dense[1].x - cur.x;
+      tz = dense[1].z - cur.z;
+    } else if (i === dense.length - 1) {
+      tx = cur.x - dense[i - 1].x;
+      tz = cur.z - dense[i - 1].z;
+    } else {
+      tx = dense[i + 1].x - dense[i - 1].x;
+      tz = dense[i + 1].z - dense[i - 1].z;
+    }
+    const len = Math.hypot(tx, tz) || 1;
+    tx /= len;
+    tz /= len;
+    // Object yaw 0 faces -Z → world forward = (-sin(yaw), -cos(yaw))
+    const yaw = Math.atan2(-tx, -tz);
+
+    if (i > 0) {
+      sAcc += Math.hypot(cur.x - dense[i - 1].x, cur.z - dense[i - 1].z);
+    }
+    samples.push({ s: sAcc, z: cur.z, x: cur.x, yaw, halfW: cur.halfW, tx, tz });
+  }
+
+  // Unwrap yaw so lerp along the path never jumps ±π
+  for (let i = 1; i < samples.length; i++) {
+    let d = samples[i].yaw - samples[i - 1].yaw;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    samples[i].yaw = samples[i - 1].yaw + d;
+  }
+
+  const halfW = samples.reduce((sum, p) => sum + p.halfW, 0) / samples.length;
+
+  return {
+    samples,
+    length: sAcc,
+    halfW,
+    zMin: Math.min(samples[0].z, samples[samples.length - 1].z),
+    zMax: Math.max(samples[0].z, samples[samples.length - 1].z),
+  };
+}
+
+function catmull(p0, p1, p2, p3, t) {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return 0.5 * (2 * p1 + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
+}
+
+function pathAtS(s, out = _pathA) {
+  if (!pathSamples.length) {
+    out.s = 0;
+    out.z = 0;
+    out.x = 0;
+    out.yaw = 0;
+    out.halfW = roadHalfWidth;
+    out.tx = 0;
+    out.tz = -1;
+    return out;
+  }
+  const first = pathSamples[0];
+  const last = pathSamples[pathSamples.length - 1];
+  if (s <= first.s) {
+    out.s = first.s;
+    out.z = first.z;
+    out.x = first.x;
+    out.yaw = first.yaw;
+    out.halfW = first.halfW;
+    out.tx = first.tx;
+    out.tz = first.tz;
+    return out;
+  }
+  if (s >= last.s) {
+    out.s = last.s;
+    out.z = last.z;
+    out.x = last.x;
+    out.yaw = last.yaw;
+    out.halfW = last.halfW;
+    out.tx = last.tx;
+    out.tz = last.tz;
+    return out;
+  }
+  let lo = 0;
+  let hi = pathSamples.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (pathSamples[mid].s < s) lo = mid;
+    else hi = mid;
+  }
+  const a = pathSamples[lo];
+  const b = pathSamples[hi];
+  const t = (s - a.s) / Math.max(b.s - a.s, 1e-6);
+  let tx = a.tx + (b.tx - a.tx) * t;
+  let tz = a.tz + (b.tz - a.tz) * t;
+  const len = Math.hypot(tx, tz) || 1;
+  tx /= len;
+  tz /= len;
+  out.s = s;
+  out.z = a.z + (b.z - a.z) * t;
+  out.x = a.x + (b.x - a.x) * t;
+  out.yaw = a.yaw + (b.yaw - a.yaw) * t;
+  out.halfW = a.halfW + (b.halfW - a.halfW) * t;
+  out.tx = tx;
+  out.tz = tz;
+  return out;
+}
+
+/** World pose on the curved road for lateral offset (m). */
+function poseOnPath(s, laneOffset, out = _poseA) {
+  const p = pathAtS(s, _pathB);
+  // Right of travel in XZ for tangent (tx, tz)
+  const nx = p.tz;
+  const nz = -p.tx;
+  out.x = p.x + laneOffset * nx;
+  out.z = p.z + laneOffset * nz;
+  out.y = roadSurfaceY;
+  out.yaw = p.yaw;
+  out.halfW = p.halfW;
+  out.tx = p.tx;
+  out.tz = p.tz;
+  out.pathX = p.x;
+  out.pathZ = p.z;
+  return out;
+}
+
+function addTunnelLights() {
+  // Cap dynamic lights (3d-js-skills: lighting-limit-lights) — fewer, brighter fixtures
+  const MAX_LIGHTS = isMobile ? 6 : 10;
+  if (!pathSamples.length) return;
+  const bulbGeo = new THREE.SphereGeometry(0.08, 8, 8);
+  const bulbMat = new THREE.MeshStandardMaterial({
+    color: 0xffe6c0,
+    emissive: 0xffc878,
+    emissiveIntensity: 1.8,
+    roughness: 0.35,
+  });
+  const endS = pathSamples[pathSamples.length - 1].s;
+  for (let i = 0; i < MAX_LIGHTS; i++) {
+    const p = pathAtS(((i + 0.5) / MAX_LIGHTS) * endS, _pathA);
+    const ceiling = new THREE.PointLight(0xffe2b5, isMobile ? 3.6 : 3.2, 30, 1.35);
+    ceiling.position.set(p.x, roadSurfaceY + 3.45, p.z);
+    scene.add(ceiling);
+
+    const bulb = new THREE.Mesh(bulbGeo, bulbMat);
+    bulb.position.copy(ceiling.position);
+    bulb.castShadow = false;
+    bulb.receiveShadow = false;
+    bulb.frustumCulled = true;
+    scene.add(bulb);
+    freezeStatic(bulb);
+  }
+}
+
+function clearPathGuide() {
+  if (!pathLine) return;
+  scene.remove(pathLine);
+  pathLine.geometry.dispose();
+  pathLine.material.dispose();
+  pathLine = null;
+}
+
+function fitTunnelRoad(gltfScene) {
+  const wrapper = new THREE.Group();
+  wrapper.add(gltfScene);
+
+  const box0 = new THREE.Box3().setFromObject(wrapper);
+  const size = new THREE.Vector3();
+  box0.getSize(size);
+
+  if (size.y >= size.x && size.y >= size.z) {
+    wrapper.rotation.x = -Math.PI / 2;
+  } else if (size.x > size.z * 1.2 && size.x > size.y) {
+    wrapper.rotation.y = Math.PI / 2;
+  }
+
+  wrapper.updateMatrixWorld(true);
+  const box1 = new THREE.Box3().setFromObject(wrapper);
+  box1.getSize(size);
+  if (size.y < 2.5) wrapper.scale.setScalar(5 / Math.max(size.y, 0.01));
+
+  groundObject(wrapper);
+
+  wrapper.traverse((o) => {
+    if (!o.isMesh) return;
+    // Tunnel is static — receive only (selective shadows)
+    o.castShadow = false;
+    o.receiveShadow = true;
+    o.frustumCulled = true;
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    mats.forEach((m) => {
+      if (!m) return;
+      if (m.map) m.map.colorSpace = THREE.SRGBColorSpace;
+      m.side = THREE.DoubleSide; // interior visible from inside
+    });
+  });
+
+  const path = buildDrivePath(wrapper);
+  pathSamples = path.samples;
+  pathLength = path.length;
+  roadHalfWidth = path.halfW;
+  trackZMin = path.zMin;
+  trackZMax = path.zMax;
+  roadSurfaceY = 0;
+
+  scene.add(wrapper);
+  freezeStatic(wrapper);
+  addTunnelLights();
+  clearPathGuide(); // no debug centerline — car already follows the curve
+
+  console.info("[tunnel path]", {
+    samples: pathSamples.length,
+    length: +pathLength.toFixed(1),
+    halfW: +roadHalfWidth.toFixed(2),
+    yaw0: pathSamples[0]?.yaw,
+    yawMid: pathSamples[pathSamples.length >> 1]?.yaw,
+  });
+
+  return wrapper;
+}
+
+function makeBoard(w, h, d, color) {
+  return new THREE.Mesh(
+    new THREE.BoxGeometry(w, h, d),
+    new THREE.MeshStandardMaterial({ color, roughness: 0.45, metalness: 0.25 })
+  );
+}
+
+function loadTexture(url) {
+  return new Promise((resolve, reject) => {
+    new THREE.TextureLoader().load(
+      url,
+      (tex) => {
+        tex.colorSpace = THREE.SRGBColorSpace;
+        resolve(tex);
+      },
+      undefined,
+      reject
+    );
+  });
+}
+
+/** Fit a GLB prop so its longest edge ≈ maxDim metres, grounded on local Y. */
+function fitGltfProp(gltfScene, maxDim) {
+  // Normalize weird Sketchfab / negative scales so Box3 is trustworthy
+  gltfScene.traverse((o) => {
+    if (!o.isMesh && !o.isObject3D) return;
+    if (o.scale) {
+      o.scale.x = Math.abs(o.scale.x) || 1;
+      o.scale.y = Math.abs(o.scale.y) || 1;
+      o.scale.z = Math.abs(o.scale.z) || 1;
+    }
+  });
+  gltfScene.updateMatrixWorld(true);
+
+  const wrapper = new THREE.Group();
+  wrapper.add(gltfScene);
+  wrapper.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(wrapper);
+  const size = new THREE.Vector3();
+  const center = new THREE.Vector3();
+  box.getSize(size);
+  box.getCenter(center);
+  if (!Number.isFinite(size.x) || size.length() < 1e-8) {
+    console.warn("[fitGltfProp] empty bbox", size);
+    return null;
+  }
+  gltfScene.position.sub(center);
+  const longest = Math.max(size.x, size.y, size.z, 1e-6);
+  wrapper.scale.setScalar(maxDim / longest);
+  wrapper.updateMatrixWorld(true);
+  const grounded = new THREE.Box3().setFromObject(wrapper);
+  wrapper.position.y -= grounded.min.y;
+  wrapper.traverse((o) => {
+    if (!o.isMesh) return;
+    o.castShadow = true;
+    o.receiveShadow = true;
+    o.renderOrder = 3;
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    mats.forEach((m) => {
+      if (!m) return;
+      if (m.map) m.map.colorSpace = THREE.SRGBColorSpace;
+      m.side = THREE.DoubleSide;
+      m.depthWrite = true;
+      m.transparent = false;
+      m.opacity = 1;
+    });
+  });
+  return wrapper;
+}
+
+async function loadGltf(url) {
+  const loader = new GLTFLoader();
+  return new Promise((resolve, reject) => loader.load(url, resolve, undefined, reject));
+}
+
+async function makePhotoModule(imgUrl, w, d, h = 0.008, fallbackColor = 0x1a1a1a) {
+  const g = new THREE.Group();
+  const base = makeBoard(w, h, d, fallbackColor);
+  base.renderOrder = 3;
+  g.add(base);
+  try {
+    const tex = await loadTexture(imgUrl);
+    const face = new THREE.Mesh(
+      new THREE.PlaneGeometry(w * 0.94, d * 0.94),
+      new THREE.MeshStandardMaterial({
+        map: tex,
+        roughness: 0.5,
+        metalness: 0.05,
+        emissive: 0x222222,
+        emissiveIntensity: 0.15,
+      })
+    );
+    face.rotation.x = -Math.PI / 2;
+    face.position.y = h * 0.5 + 0.001;
+    face.renderOrder = 4;
+    g.add(face);
+  } catch (err) {
+    console.warn("photo module texture failed", imgUrl, err);
+  }
+  return g;
+}
+
+function makeMotor() {
+  const g = new THREE.Group();
+  const body = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.024, 0.024, 0.07, 20),
+    new THREE.MeshStandardMaterial({ color: 0x90a4ae, metalness: 0.55, roughness: 0.4 })
+  );
+  body.rotation.z = Math.PI / 2;
+  body.renderOrder = 3;
+  const gear = new THREE.Mesh(
+    new THREE.BoxGeometry(0.036, 0.04, 0.036),
+    new THREE.MeshStandardMaterial({ color: 0xffc107, roughness: 0.55, metalness: 0.1 })
+  );
+  gear.position.x = 0.05;
+  gear.renderOrder = 3;
+  g.add(body, gear);
+  return g;
+}
+
+async function placeHardware(carLength = 1.95, carWidth = 0.85) {
+  while (hardwareRoot.children.length) hardwareRoot.remove(hardwareRoot.children[0]);
+  Object.keys(partMeshes).forEach((k) => delete partMeshes[k]);
+  Object.keys(ledMeshes).forEach((k) => delete ledMeshes[k]);
+
+  // Sit modules clearly inside the cabin volume (above floor, under roof)
+  const floorY = 0.34;
+  const cabinZ = 0.05;
+  const rearZ = carLength * 0.22;
+
+  const tray = new THREE.Mesh(
+    new THREE.BoxGeometry(carWidth * 0.62, 0.012, carLength * 0.36),
+    new THREE.MeshStandardMaterial({
+      color: 0x3d3d38,
+      roughness: 0.7,
+      metalness: 0.1,
+      emissive: 0x111111,
+      emissiveIntensity: 0.2,
+    })
+  );
+  tray.position.set(0, floorY - 0.02, cabinZ);
+  tray.renderOrder = 2;
+  hardwareRoot.add(tray);
+
+  function add(id, obj, x, y, z, rotY = 0) {
+    obj.userData.partId = id;
+    obj.traverse((c) => {
+      if (c.isMesh) {
+        c.userData.partId = id;
+        c.renderOrder = Math.max(c.renderOrder || 0, 3);
+      }
+    });
+    obj.position.set(x, y, z);
+    obj.rotation.y = rotY;
+    hardwareRoot.add(obj);
+    partMeshes[id] = obj;
+  }
+
+  // Everything stays on the cabin tray — nothing mounted on the bumper/nose
+  const espBoard = await makePhotoModule("./assets/hardware/esp32-cam.jpg", 0.09, 0.07, 0.01, 0x1b5e20);
+  const nanoBoard = await makePhotoModule("./assets/hardware/nano.jpg", 0.048, 0.09, 0.01, 0x1565c0);
+  const drvBoard = await makePhotoModule("./assets/hardware/tb6612.jpg", 0.075, 0.06, 0.011, 0xb71c1c);
+  const usBoardL = await makePhotoModule("./assets/hardware/hcsr04.jpg", 0.07, 0.035, 0.01, 0x2e7d32);
+  const usBoardR = await makePhotoModule("./assets/hardware/hcsr04.jpg", 0.07, 0.035, 0.01, 0x2e7d32);
+
+  add("esp32", espBoard, 0, floorY, cabinZ - 0.06, 0);
+  add("usL", usBoardL, -carWidth * 0.22, floorY, cabinZ + 0.08, 0);
+  add("usR", usBoardR, carWidth * 0.22, floorY, cabinZ + 0.08, 0);
+  add("nano", nanoBoard, -0.13, floorY, cabinZ + 0.02, 0);
+  add("driver", drvBoard, 0.13, floorY, cabinZ + 0.05, 0);
+
+  const buck = makeBoard(0.05, 0.012, 0.035, 0x6a1b9a);
+  buck.renderOrder = 3;
+  add("buck", buck, 0.13, floorY, cabinZ - 0.11);
+
+  const batt = new THREE.Group();
+  [-0.02, 0.02].forEach((x) => {
+    const cell = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.015, 0.015, 0.09, 20),
+      new THREE.MeshStandardMaterial({
+        color: 0x455a64,
+        metalness: 0.45,
+        roughness: 0.35,
+        emissive: 0x222222,
+        emissiveIntensity: 0.1,
+      })
+    );
+    cell.rotation.z = Math.PI / 2;
+    cell.position.set(x, 0.015, 0);
+    cell.renderOrder = 3;
+    batt.add(cell);
+  });
+  add("batt", batt, 0, floorY, rearZ);
+
+  add("motorL", makeMotor(), -carWidth * 0.34, 0.24, rearZ);
+  add("motorR", makeMotor(), carWidth * 0.34, 0.24, rearZ);
+
+  const leds = new THREE.Group();
+  [
+    ["green", 0x0f7b6c, -0.04],
+    ["amber", 0xcb912f, 0],
+    ["red", 0xe03e3e, 0.04],
+  ].forEach(([name, color, x]) => {
+    const led = new THREE.Mesh(
+      new THREE.SphereGeometry(0.014, 14, 14),
+      new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.55 })
+    );
+    led.position.set(x, 0, 0);
+    led.renderOrder = 4;
+    leds.add(led);
+    ledMeshes[name] = led;
+  });
+  // Keep status LEDs low on the tray — not a tall stack in front of the cabin
+  add("leds", leds, 0, floorY + 0.04, cabinZ - 0.02);
+
+  hardwareRoot.visible = true;
+  console.info("[hardware]", Object.keys(partMeshes), "children", hardwareRoot.children.length);
+}
+
+function makeLabel(title, subtitle, color) {
+  const c = document.createElement("canvas");
+  c.width = 768;
+  c.height = 220;
+  const ctx = c.getContext("2d");
+  ctx.fillStyle = "rgba(255,255,255,0.95)";
+  roundRect(ctx, 16, 24, 736, 172, 18);
+  ctx.fill();
+  ctx.strokeStyle = `#${color.toString(16).padStart(6, "0")}`;
+  ctx.lineWidth = 6;
+  roundRect(ctx, 16, 24, 736, 172, 18);
+  ctx.stroke();
+  ctx.fillStyle = "#37352f";
+  ctx.font = "700 44px Segoe UI, Helvetica Neue, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(title, 384, 88);
+  ctx.fillStyle = "#787774";
+  ctx.font = "500 28px Segoe UI, Helvetica Neue, sans-serif";
+  const line = subtitle.length > 42 ? `${subtitle.slice(0, 40)}…` : subtitle;
+  ctx.fillText(line, 384, 148);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const spr = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
+  spr.scale.set(0.72, 0.21, 1);
+  return spr;
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function applyGhost(on) {
+  state.ghost = on;
+  bodyMats.forEach((m) => {
+    m.transparent = true;
+    m.opacity = on ? GHOST_OPACITY : 1;
+    m.depthWrite = !on;
+    m.needsUpdate = true;
+  });
+  // Wheels stay fully opaque black
+  wheelMeshes.forEach((w) => {
+    const mats = Array.isArray(w.material) ? w.material : [w.material];
+    mats.forEach((m) => {
+      if (!m) return;
+      m.transparent = false;
+      m.opacity = 1;
+      m.color?.setHex?.(0x050505);
+    });
+  });
+  hardwareRoot.visible = true;
+}
+
+/**
+ * Place a road obstacle template on the curved path and register it for sensing.
+ * @param {"barrier"|"cone"} kind
+ */
+function placePathObstacle(template, p, opts = {}) {
+  const laneLat = Math.min(LANE_OFFSET, roadHalfWidth * 0.28);
+  const s = THREE.MathUtils.clamp(pathLength * p.sFrac, 10, pathLength - 10);
+  const lat = laneLat * p.lane;
+  const pose = poseOnPath(s, lat);
+
+  const inst = template.clone(true);
+  inst.updateMatrixWorld(true);
+  const box0 = new THREE.Box3().setFromObject(inst);
+  const size0 = new THREE.Vector3();
+  box0.getSize(size0);
+  const targetH = opts.targetH ?? null;
+  const targetW = opts.targetW ?? null;
+  if (targetH != null) {
+    const curH = Math.max(size0.y, 0.001);
+    if (Math.abs(curH - targetH) > 0.05) inst.scale.setScalar(targetH / curH);
+  } else if (targetW != null) {
+    const curW = Math.max(size0.x, size0.z, 0.001);
+    if (Math.abs(curW - targetW) > 0.15) inst.scale.setScalar(targetW / curW);
+  }
+
+  // Barriers sit across the lane; cones stand upright facing travel
+  inst.rotation.y = pose.yaw + (opts.yawOffset ?? Math.PI / 2);
+  inst.position.set(pose.x, roadSurfaceY, pose.z);
+  inst.updateMatrixWorld(true);
+
+  const grounded = new THREE.Box3().setFromObject(inst);
+  inst.position.y += roadSurfaceY - grounded.min.y;
+  inst.updateMatrixWorld(true);
+  const midBox = new THREE.Box3().setFromObject(inst);
+  midBox.getCenter(_boxCenter);
+  inst.position.x += pose.x - _boxCenter.x;
+  inst.position.z += pose.z - _boxCenter.z;
+  inst.updateMatrixWorld(true);
+
+  inst.traverse((o) => {
+    if (o.isMesh) {
+      o.castShadow = !isMobile;
+      o.receiveShadow = true;
+      o.frustumCulled = true;
+    }
+  });
+  scene.add(inst);
+
+  const wb = new THREE.Box3().setFromObject(inst);
+  wb.getSize(_boxSize);
+  wb.getCenter(_boxCenter);
+
+  const onPath = poseOnPath(s, 0, _poseB);
+  const lateral = Math.hypot(_boxCenter.x - onPath.x, _boxCenter.z - onPath.z);
+  if (lateral > roadHalfWidth * 0.45) {
+    inst.position.x += onPath.x - _boxCenter.x;
+    inst.position.z += onPath.z - _boxCenter.z;
+    inst.updateMatrixWorld(true);
+    wb.setFromObject(inst);
+    wb.getSize(_boxSize);
+    wb.getCenter(_boxCenter);
+  }
+
+  freezeStatic(inst);
+
+  obstacles.push({
+    x: _boxCenter.x,
+    z: _boxCenter.z,
+    w: _boxSize.x,
+    d: _boxSize.z,
+    h: _boxSize.y,
+    s,
+    lat,
+    lane: p.lane,
+    kind: opts.kind || "barrier",
+    mesh: inst,
+  });
+}
+
+function spawnBarriers() {
+  if (!barrierTemplate || !pathSamples.length) return;
+  const placements = [
+    { lane: 1, sFrac: 0.12 },
+    { lane: -1, sFrac: 0.24 },
+    { lane: 1, sFrac: 0.36 },
+    { lane: -1, sFrac: 0.48 },
+    { lane: 1, sFrac: 0.60 },
+    { lane: -1, sFrac: 0.72 },
+    { lane: 1, sFrac: 0.84 },
+  ];
+  placements.forEach((p) => placePathObstacle(barrierTemplate, p, { targetW: 1.05, kind: "barrier" }));
+}
+
+/**
+ * Traffic cones on the curved path (avoidance-aware).
+ * Asset: Sketchfab "Obstacle conus" by AAAndrey (CC-BY)
+ * https://sketchfab.com/3d-models/obstacle-conus-9c351c8ce517403ca609c6352da7d524
+ */
+function spawnCones() {
+  if (!coneTemplate || !pathSamples.length) return;
+  const placements = [
+    { lane: -1, sFrac: 0.30 },
+    { lane: 1, sFrac: 0.52 },
+    { lane: -1, sFrac: 0.66 },
+  ];
+  placements.forEach((p) =>
+    placePathObstacle(coneTemplate, p, { targetH: 0.78, yawOffset: 0, kind: "cone" })
+  );
+}
+
+async function loadAssets() {
+  const loader = new GLTFLoader();
+  setLoad(0.04, "Loading tunnel interior…");
+
+  const roadGltf = await new Promise((resolve, reject) => {
+    loader.load(
+      "./assets/tunnel_road_fit.glb",
+      resolve,
+      (e) => setLoad(0.04 + 0.28 * (e.loaded / Math.max(e.total || 1, 1)), "Loading tunnel interior…"),
+      reject
+    );
+  });
+  fitTunnelRoad(roadGltf.scene);
+
+  setLoad(0.35, "Loading SUV into tunnel…");
+  const carGltf = await new Promise((resolve, reject) => {
+    loader.load(
+      "./assets/car.glb",
+      resolve,
+      (e) => setLoad(0.35 + 0.35 * (e.loaded / Math.max(e.total || 1, 1)), "Loading SUV mesh…"),
+      reject
+    );
+  });
+
+  carLoaded = fitAndOrientCar(carGltf.scene);
+  carRoot.add(carLoaded);
+
+  setLoad(0.55, "Mounting cabin hardware (ESP32 / HC-SR04)…");
+  const carBox = new THREE.Box3().setFromObject(carLoaded);
+  const carSize = new THREE.Vector3();
+  carBox.getSize(carSize);
+  await placeHardware(carSize.z || 1.95, carSize.x || 0.9);
+
+  setLoad(0.78, "Placing barriers inside tunnel…");
+  const barrierGltf = await new Promise((resolve, reject) => {
+    loader.load(
+      "./assets/barrier_fit.glb",
+      resolve,
+      (e) => setLoad(0.75 + 0.22 * (e.loaded / Math.max(e.total || 1, 1)), "Loading barriers…"),
+      reject
+    );
+  });
+
+  barrierTemplate = new THREE.Group();
+  barrierTemplate.add(barrierGltf.scene);
+  // Make height stand on +Y (fitted export can leave height on Z)
+  barrierTemplate.updateMatrixWorld(true);
+  let bb = new THREE.Box3().setFromObject(barrierTemplate);
+  const size = new THREE.Vector3();
+  bb.getSize(size);
+  if (size.z >= size.y && size.z < size.x) {
+    barrierGltf.scene.rotation.x = -Math.PI / 2;
+  }
+  barrierTemplate.updateMatrixWorld(true);
+  bb = new THREE.Box3().setFromObject(barrierTemplate);
+  const c = new THREE.Vector3();
+  bb.getCenter(c);
+  barrierGltf.scene.position.x -= c.x;
+  barrierGltf.scene.position.z -= c.z;
+  barrierTemplate.updateMatrixWorld(true);
+  bb = new THREE.Box3().setFromObject(barrierTemplate);
+  barrierGltf.scene.position.y -= bb.min.y;
+  barrierTemplate.updateMatrixWorld(true);
+  spawnBarriers();
+
+  setLoad(0.9, "Placing Obstacle conus…");
+  try {
+    const coneGltf = await new Promise((resolve, reject) => {
+      loader.load("./assets/obstacle_conus_fit.glb", resolve, undefined, reject);
+    });
+    coneTemplate = new THREE.Group();
+    coneTemplate.add(coneGltf.scene);
+    coneTemplate.updateMatrixWorld(true);
+    let cbb = new THREE.Box3().setFromObject(coneTemplate);
+    const cc = new THREE.Vector3();
+    cbb.getCenter(cc);
+    coneGltf.scene.position.x -= cc.x;
+    coneGltf.scene.position.z -= cc.z;
+    coneTemplate.updateMatrixWorld(true);
+    cbb = new THREE.Box3().setFromObject(coneTemplate);
+    coneGltf.scene.position.y -= cbb.min.y;
+    coneTemplate.updateMatrixWorld(true);
+    coneTemplate.traverse((o) => {
+      if (!o.isMesh || !o.material) return;
+      o.castShadow = true;
+      o.receiveShadow = true;
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      mats.forEach((m) => {
+        if (!m) return;
+        if (m.map) m.map.colorSpace = THREE.SRGBColorSpace;
+        m.side = THREE.DoubleSide;
+      });
+    });
+    spawnCones();
+    console.info("[cones] Obstacle conus ×3 on path (AAAndrey / Sketchfab CC-BY)");
+  } catch (err) {
+    console.warn("obstacle_conus_fit.glb", err);
+  }
+
+  const lane = Math.min(LANE_OFFSET, roadHalfWidth * 0.28);
+  state.lane = 1;
+  state.x = lane;
+  state.targetX = lane;
+  state.laneChange = null;
+  state.s = Math.max(2, pathLength * 0.04);
+  const start = poseOnPath(state.s, state.x);
+  state.z = start.z;
+  state.yaw = start.yaw;
+  carRoot.position.set(start.x, start.y, start.z);
+  carRoot.rotation.y = state.yaw;
+
+  // Default: chase from behind looking FORWARD down the tunnel
+  userOrbiting = false;
+  setForwardCamera(start);
+
+  setLoad(1, "Ready — car & barriers inside tunnel");
+  document.getElementById("loader").classList.add("hidden");
+  state.ready = true;
+  applyGhost(true);
+}
+
+/** True after the user drags OrbitControls — chase cam yields until reset/play. */
+let userOrbiting = false;
+controls.addEventListener("start", () => {
+  userOrbiting = true;
+});
+
+/**
+ * Default open view: camera ahead looking at the nose (car comes toward you).
+ * After that we only keep the orbit pivot on the car — never force camera
+ * position — so drag / zoom / pan work normally.
+ */
+const CAM_AHEAD = 11;
+const CAM_SIDE = 0.9;
+const CAM_HEIGHT = 2.25;
+
+function setForwardCamera(pose) {
+  const tang = pathAtS(state.s);
+  camera.position.set(
+    pose.x + tang.tx * CAM_AHEAD + tang.tz * CAM_SIDE,
+    roadSurfaceY + CAM_HEIGHT,
+    pose.z + tang.tz * CAM_AHEAD - tang.tx * CAM_SIDE
+  );
+  controls.target.set(pose.x, roadSurfaceY + 0.8, pose.z);
+  controls.update();
+}
+
+function updateChaseCamera(pose, dt) {
+  if (state.inspecting) return;
+  // Pivot follows the car so OrbitControls stay usable; do not teleport the camera
+  const follow = userOrbiting ? 1.8 : 4.0;
+  _camLook.set(pose.x, roadSurfaceY + 0.8, pose.z);
+  controls.target.lerp(_camLook, Math.min(1, follow * dt));
+}
+
+/** Nearest obstacle ahead that still overlaps the car's lateral path. */
+function senseRange() {
+  let best = 9;
+  for (const o of obstacles) {
+    const ds = (o.s ?? 0) - state.s - 1.0;
+    if (ds < 0) continue; // already passed
+    const obsLat = o.lat ?? (o.lane ?? 0) * Math.min(LANE_OFFSET, roadHalfWidth * 0.28);
+    // Block only if obstacle is in our current / upcoming lateral corridor
+    if (Math.abs(obsLat - state.x) > LANE_CLEAR_LAT) continue;
+    best = Math.min(best, ds);
+  }
+  return best;
+}
+
+function laneIsClear(laneId, sFrom, sTo) {
+  const laneLat = laneId * Math.min(LANE_OFFSET, pathAtS(state.s).halfW * 0.28);
+  for (const o of obstacles) {
+    const obsLat = o.lat ?? (o.lane ?? 0) * Math.min(LANE_OFFSET, roadHalfWidth * 0.28);
+    if (Math.abs(obsLat - laneLat) > LANE_CLEAR_LAT * 0.85) continue;
+    const os = o.s ?? 0;
+    if (os >= sFrom - 0.5 && os <= sTo) return false;
+  }
+  return true;
+}
+
+function setMode(mode) {
+  state.mode = mode;
+  const pill = document.getElementById("modePill");
+  pill.classList.remove("amber", "red");
+  if (mode === "green") pill.textContent = "LANE FOLLOW";
+  else if (mode === "amber") {
+    pill.textContent = "PATH CHANGE";
+    pill.classList.add("amber");
+  } else {
+    pill.textContent = "SHORT BRAKE";
+    pill.classList.add("red");
+  }
+  Object.entries(ledMeshes).forEach(([name, mesh]) => {
+    mesh.material.emissiveIntensity = name === mode ? 1.7 : 0.12;
+  });
+}
+
+function smoothstep(t) {
+  const u = Math.max(0, Math.min(1, t));
+  return u * u * (3 - 2 * u);
+}
+
+function beginLaneChange(laneTo, latTo) {
+  if (state.laneChange) return;
+  if (state.lane === laneTo && Math.abs(state.x - latTo) < 0.05) return;
+  state.laneChange = {
+    from: state.x,
+    to: latTo,
+    t: 0,
+    duration: LANE_CHANGE_S / Math.max(0.7, state.speedScale),
+    laneFrom: state.lane,
+    laneTo,
+  };
+  state.targetX = latTo;
+}
+
+function planTarget(dt) {
+  const range = senseRange();
+  state.range = range;
+  const laneW = Math.min(LANE_OFFSET, pathAtS(state.s).halfW * 0.28);
+  const desired = state.lane * laneW;
+  state.errorPx = (state.x - desired) * 180;
+
+  // Finish an in-progress lane change without re-planning away from it
+  if (state.laneChange) {
+    setMode("amber");
+    state.targetSpeed = AVOID_SPEED * state.speedScale;
+    return;
+  }
+
+  if (state.brakeHold > 0) {
+    state.brakeHold -= dt;
+    setMode("red");
+    state.targetSpeed = 0;
+    return;
+  }
+
+  if (range <= EMERGENCY_M) {
+    // Last chance: change path if the other lane is clear ahead
+    const other = -state.lane;
+    if (laneIsClear(other, state.s, state.s + WARN_M + 4)) {
+      beginLaneChange(other, other * laneW);
+      setMode("amber");
+      state.targetSpeed = CRAWL * state.speedScale;
+      return;
+    }
+    setMode("red");
+    state.targetSpeed = 0;
+    if (range <= EMERGENCY_M * 0.55) state.brakeHold = 0.55;
+    return;
+  }
+
+  if (range <= WARN_M) {
+    setMode("amber");
+    const other = -state.lane;
+    // Look far enough that the lane change finishes before the barrier
+    const look = state.s + Math.max(WARN_M + 3, state.speed * LANE_CHANGE_S + 2);
+    if (laneIsClear(other, state.s - 0.5, look)) {
+      beginLaneChange(other, other * laneW);
+      state.targetSpeed = AVOID_SPEED * state.speedScale;
+    } else {
+      state.targetSpeed = CRAWL * state.speedScale;
+    }
+    return;
+  }
+
+  setMode("green");
+  state.targetX = state.lane * laneW;
+  state.targetSpeed = CRUISE * state.speedScale;
+}
+
+function resetSim() {
+  const lane = Math.min(LANE_OFFSET, roadHalfWidth * 0.28);
+  state.s = Math.max(2, pathLength * 0.04);
+  state.lane = 1;
+  state.x = lane;
+  state.targetX = lane;
+  state.laneChange = null;
+  state.inspecting = false;
+  userOrbiting = false;
+  const pose = poseOnPath(state.s, state.x);
+  state.z = pose.z;
+  state.yaw = pose.yaw;
+  state.speed = 0;
+  state.targetSpeed = CRUISE * state.speedScale;
+  state.brakeHold = 0;
+  state.playing = true;
+  document.getElementById("btnPlay").textContent = "Pause";
+  document.getElementById("btnStopInspect").textContent = "Stop & inspect";
+  carRoot.position.set(pose.x, pose.y, pose.z);
+  carRoot.rotation.y = state.yaw;
+  setForwardCamera(pose);
+}
+
+function fillSidePanel(p) {
+  const title = document.getElementById("partTitle");
+  const role = document.getElementById("partRole");
+  const about = document.getElementById("partAbout");
+  const wrap = document.getElementById("sketchfabEmbed");
+  if (!p) {
+    title.textContent = "Cabin hardware";
+    role.textContent = "Hover or click a module on the car";
+    about.textContent =
+      "Ghost the body to see the tray. A teacher card opens over the viewport with a photo or interactive 3D model.";
+    wrap.classList.add("hidden");
+    wrap.innerHTML = "";
+    return;
+  }
+  title.textContent = p.name;
+  role.textContent = p.role;
+  about.textContent = p.about;
+  if (p.sketchfab) {
+    const sf = p.sketchfab;
+    wrap.classList.remove("hidden");
+    wrap.innerHTML = `
+      <iframe title="${sf.title}" src="https://sketchfab.com/models/${sf.uid}/embed"
+        allow="autoplay; fullscreen; xr-spatial-tracking" allowfullscreen></iframe>
+      <p class="sf-credit">
+        <a href="https://sketchfab.com/3d-models/tb6612fng-motor-driver-${sf.uid}" target="_blank" rel="noopener">${sf.title}</a>
+        by <a href="${sf.authorUrl}" target="_blank" rel="noopener">${sf.author}</a> on Sketchfab
+      </p>`;
+  } else {
+    wrap.classList.add("hidden");
+    wrap.innerHTML = "";
+  }
+}
+
+function showHwOverlay(p, pinned = false) {
+  const overlay = document.getElementById("hwOverlay");
+  const media = document.getElementById("hwMedia");
+  if (!p) {
+    if (!overlayPinned) overlay.classList.add("hidden");
+    return;
+  }
+  document.getElementById("hwTitle").textContent = p.name;
+  document.getElementById("hwRole").textContent = p.role;
+  document.getElementById("hwAbout").textContent = p.about;
+  if (p.sketchfab) {
+    media.innerHTML = `<iframe title="${p.sketchfab.title}"
+      src="https://sketchfab.com/models/${p.sketchfab.uid}/embed?autostart=1&ui_theme=dark"
+      allow="autoplay; fullscreen; xr-spatial-tracking" allowfullscreen></iframe>`;
+  } else if (p.image) {
+    media.innerHTML = `<img src="${p.image}" alt="${p.name}" />`;
+  } else {
+    const hex = `#${p.color.toString(16).padStart(6, "0")}`;
+    media.innerHTML = `<div style="width:100%;height:100%;display:grid;place-items:center;background:${hex}22;color:${hex};font-weight:700;font-size:18px">${p.name}</div>`;
+  }
+  overlay.classList.remove("hidden");
+  overlay.classList.toggle("pinned", pinned);
+  overlayPinned = pinned;
+}
+
+function hideHwOverlay(force = false) {
+  if (overlayPinned && !force) return;
+  overlayPinned = false;
+  document.getElementById("hwOverlay").classList.add("hidden");
+  document.getElementById("hwOverlay").classList.remove("pinned");
+}
+
+function selectPart(id, { pin = true } = {}) {
+  state.selected = id;
+  document.querySelectorAll(".bom button").forEach((b) => b.classList.toggle("active", b.dataset.id === id));
+  const p = PARTS.find((x) => x.id === id);
+  fillSidePanel(p || null);
+  if (p) showHwOverlay(p, pin);
+  else if (pin) hideHwOverlay(true);
+}
+
+function stopAndInspect() {
+  state.playing = false;
+  state.inspecting = true;
+  state.speed = 0;
+  state.targetSpeed = 0;
+  document.getElementById("btnPlay").textContent = "Play";
+  document.getElementById("btnStopInspect").textContent = "Inspecting…";
+  document.getElementById("ghostBody").checked = true;
+  applyGhost(true);
+  const local = new THREE.Vector3(0, 0.45, 0);
+  carRoot.localToWorld(local);
+  controls.target.copy(local);
+  camera.position.copy(local).add(new THREE.Vector3(1.6, 1.1, 2.2));
+}
+
+const bomList = document.getElementById("bomList");
+PARTS.forEach((p) => {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.dataset.id = p.id;
+  btn.innerHTML = `${p.name}<span class="role">${p.role}</span>`;
+  btn.addEventListener("click", () => selectPart(p.id));
+  bomList.appendChild(btn);
+});
+
+document.getElementById("btnPlay").addEventListener("click", () => {
+  state.playing = !state.playing;
+  if (state.playing) {
+    state.inspecting = false;
+    userOrbiting = false;
+    document.getElementById("btnStopInspect").textContent = "Stop & inspect";
+    setForwardCamera(poseOnPath(state.s, state.x));
+  }
+  document.getElementById("btnPlay").textContent = state.playing ? "Pause" : "Play";
+});
+document.getElementById("btnStopInspect").addEventListener("click", stopAndInspect);
+document.getElementById("btnReset").addEventListener("click", resetSim);
+document.getElementById("speed").addEventListener("input", (e) => {
+  state.speedScale = Number(e.target.value);
+});
+document.getElementById("ghostBody").addEventListener("change", (e) => applyGhost(e.target.checked));
+
+const raycaster = new THREE.Raycaster();
+const pointer = new THREE.Vector2();
+
+function pickHardware(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, camera);
+  const objs = [];
+  hardwareRoot.traverse((c) => {
+    if (c.isMesh) objs.push(c);
+  });
+  const hits = raycaster.intersectObjects(objs, true);
+  if (!hits.length) return null;
+  let o = hits[0].object;
+  while (o && !o.userData.partId) o = o.parent;
+  return o?.userData.partId || null;
+}
+
+canvas.addEventListener("pointermove", (e) => {
+  if (overlayPinned) return;
+  const id = pickHardware(e.clientX, e.clientY);
+  if (id === hoverPartId) return;
+  hoverPartId = id;
+  if (id) {
+    const p = PARTS.find((x) => x.id === id);
+    if (p) showHwOverlay(p, false);
+  } else {
+    hideHwOverlay(false);
+  }
+});
+
+canvas.addEventListener("click", (e) => {
+  const id = pickHardware(e.clientX, e.clientY);
+  if (id) selectPart(id, { pin: true });
+});
+
+document.getElementById("hwClose").addEventListener("click", () => hideHwOverlay(true));
+
+function resize() {
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / Math.max(h, 1);
+  camera.updateProjectionMatrix();
+}
+window.addEventListener("resize", resize);
+resize();
+
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+
+function lerpAngle(a, b, t) {
+  let d = b - a;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return a + d * t;
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+
+  if (state.ready && state.playing) {
+    planTarget(dt);
+
+    const accel = state.targetSpeed < state.speed ? 2.8 : 1.4;
+    state.speed = lerp(state.speed, state.targetSpeed, Math.min(1, accel * dt));
+    if (Math.abs(state.speed) < 0.01 && state.targetSpeed === 0) state.speed = 0;
+
+    // Advance along curved tunnel centerline (arc length)
+    state.s += state.speed * dt;
+    const path = pathAtS(state.s, _pathA);
+    const latMax = Math.min(path.halfW * 0.34, LANE_OFFSET * 1.2);
+
+    // Gradual lane change while staying glued to the Frenet curve
+    let steerBump = 0;
+    if (state.laneChange) {
+      const lc = state.laneChange;
+      lc.t += dt;
+      const u = smoothstep(lc.t / Math.max(lc.duration, 0.01));
+      state.x = lerp(lc.from, lc.to, u);
+      // Slight nose yaw into the turn while changing lanes
+      steerBump = Math.sin(u * Math.PI) * Math.sign(lc.to - lc.from || 1) * 0.18;
+      state.steer = steerBump;
+      if (lc.t >= lc.duration) {
+        state.x = lc.to;
+        state.targetX = lc.to;
+        state.lane = lc.laneTo;
+        state.laneChange = null;
+        state.steer = 0;
+      }
+    } else {
+      state.x = lerp(state.x, state.targetX, Math.min(1, 2.2 * dt));
+      state.steer = Math.max(-1, Math.min(1, (state.targetX - state.x) * 0.7));
+    }
+    state.x = Math.max(-latMax, Math.min(latMax, state.x));
+
+    // Pose locked to curved path; yaw tracks path tangent (plus soft steer)
+    const pose = poseOnPath(state.s, state.x, _poseA);
+    state.z = pose.z;
+    // Look a bit ahead so the car banks with the curve, not the instantaneous sample
+    const lookYaw = pathAtS(state.s + Math.max(1.5, state.speed * 0.9), _pathA).yaw;
+    const yawTarget = lookYaw + steerBump;
+    state.yaw = lerpAngle(state.yaw, yawTarget, Math.min(1, 14 * dt));
+
+    carRoot.position.set(pose.x, pose.y, pose.z);
+    carRoot.rotation.y = state.yaw;
+
+    // Spin tires around the car's lateral axle (works even when mesh local axes differ)
+    carRoot.getWorldQuaternion(_wheelQuat);
+    _wheelAxle.set(1, 0, 0).applyQuaternion(_wheelQuat);
+    const spin = (state.speed / Math.max(wheelRadius, 0.05)) * dt;
+    for (let i = 0; i < wheelMeshes.length; i++) {
+      wheelMeshes[i].rotateOnWorldAxis(_wheelAxle, spin);
+    }
+
+    if (state.s >= pathLength - 6) resetSim();
+
+    updateChaseCamera(pose, dt);
+  } else if (state.ready && !state.inspecting) {
+    updateChaseCamera(poseOnPath(state.s, state.x, _poseA), dt);
+  }
+
+  controls.update();
+
+  elStatRange.textContent = state.range >= 9 ? "> 2 m" : `${(state.range * 100).toFixed(0)} cm`;
+  elStatError.textContent = `${state.errorPx >= 0 ? "+" : ""}${state.errorPx.toFixed(0)} px`;
+  elStatSteer.textContent = state.steer.toFixed(2);
+  elStatState.textContent = state.mode;
+
+  renderer.render(scene, camera);
+}
+
+renderer.setAnimationLoop(frame);
+loadAssets().catch((err) => {
+  console.error(err);
+  document.getElementById("loadHint").textContent = `Load failed: ${err.message || err}`;
+});

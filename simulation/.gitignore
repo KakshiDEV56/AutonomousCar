@@ -1,0 +1,10 @@
+# Not needed at runtime / Vercel
+assets/obstacle_conus_raw.glb
+assets/road_obstacles.glb
+assets/tunnel_road.glb
+assets/traffic_cone.glb
+scripts/
+vendor/three.min.js
+.vercel/
+assets/hardware/esp32_cam.glb
+assets/hardware/hc_sr04.glb
